@@ -31,7 +31,7 @@ fn put(mem: std.mem.Allocator, to: *[2]std.ArrayList(fixture.Item), layer: usize
     }
 }
 
-const Shape = struct { reorder: bool = false, cut: ?usize = null, short: ?usize = null, twice: bool = false, omit: bool = false };
+pub const Shape = struct { scale: f32 = 0.25, reorder: bool = false, cut: ?usize = null, short: ?usize = null, twice: bool = false, omit: bool = false };
 
 /// Two shards: `cut` names the key whose down_proj starts the second one.
 fn write(mem: std.mem.Allocator, dir: std.Io.Dir, shape: Shape) !void {
@@ -50,22 +50,27 @@ fn write(mem: std.mem.Allocator, dir: std.Io.Dir, shape: Shape) !void {
         for (&shards, runs) |*shard, run| for (run) |items| try shard.appendSlice(mem, items.items);
         if (shape.cut == key) which = 1;
     }
+    for (0..layers * experts * 3) |i| {
+        const bytes = try mem.create([4]u8);
+        std.mem.writeInt(u32, bytes, @bitCast(shape.scale * @as(f32, @floatFromInt(1 + i))), .little);
+        try shards[1].append(mem, .{ .name = try std.fmt.allocPrint(mem, "model.layers.{d}.mlp.experts.{d}.{s}.weight_scale_2", .{ i / 3 / experts, i / 3 % experts, catalog.projections[i % 3] }), .shape = .{ .rank = 0 }, .dtype = "F32", .bytes = bytes });
+    }
     if (shape.twice) try shards[1].append(mem, shards[0].items[0]);
     for (shards, [_][]const u8{ "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors" }) |shard, name|
         try dir.writeFile(io, .{ .sub_path = name, .data = try fixture.image(mem, shard.items, null) });
 }
 
-const Opened = struct {
+pub const Opened = struct {
     ck: core.Checkpoint,
     tmp: std.testing.TmpDir,
 
-    fn init(mem: std.mem.Allocator, shape: Shape) !Opened {
+    pub fn init(mem: std.mem.Allocator, shape: Shape) !Opened {
         var tmp = t.tmpDir(.{});
         errdefer tmp.cleanup();
         try write(mem, tmp.dir, shape);
         return .{ .ck = try core.Checkpoint.openModelLazy(t.allocator, io, try tmp.dir.realPathFileAlloc(io, ".", mem)), .tmp = tmp };
     }
-    fn deinit(o: *Opened) void {
+    pub fn deinit(o: *Opened) void {
         o.ck.close();
         o.tmp.cleanup();
     }
