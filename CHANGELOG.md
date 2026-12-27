@@ -4,6 +4,150 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- qwen4: catalog ModelOpt NVFP4 routed experts and read one exactly past the OS file cache, the host half of a bounded expert cache (#11339). Thanks to @ThinkOffApp.
+
+dsv41(pack): ignore zeroed compressor.ape and alias markov_head.markov_w1/w2
+
+- Ling-3.3 Metal: add the official lossless BF16 DSpark drafter (`--drafter`, `LingV3ForCausalLMDSparkMLA`), verified through the lane core, with `--mtp-confidence` and `--mtp-drafts` refused where they would be ignored (#11922). Thanks to @cantkow.
+
+cuda(tfq6): dispatch short A8 narrow-expert windows (2..8 rows, inter <= 1024) one slot per block
+
+- `#11831` **HIP weight loading:** Stage host-to-device weight uploads across all six HIP loaders through a reusable 64 MiB pinned `HostBuffer` with automatic unstaged fallback (thanks `@ruuts`).
+
+- ERNIE 5.5: declare `snap_history_prefix` so a multi-turn thinking chat past half the prompt cache evicts the older turn state instead of stranding prefill at an earlier turn (#12233). Thanks to @Bizuayeu.
+
+- CUDA: DeepSeek-V4.1 `TF_DSV41_FLOAT_LINEAR` projections now run on one row-count-invariant kernel (BF16 tensor cores, FP16 Engram wkv weights kept exact) instead of the fp64 Triton plain path, so outputs can differ by rounding from earlier releases (#12219). Thanks to @micachi.
+
+fix(dist,metal): target macOS 26.2 for Metal 4.0 cooperative-input metallibs (fixes #12231)
+
+- core(audio): share convolution windows across resampling phases (credit @joshuaswarren)
+
+- core(tokenizer): rank wide SentencePiece Unigram trie edges with 256-bit bitmaps (credit @joshuaswarren)
+
+- perf(server): replace rerank merge sort with stable index sort (3.57x-15.29x) (#12145). Thanks to @joshuaswarren.
+
+- perf(server): base64 embedding responses encode the FP32 row directly on little-endian hosts, two 12-bit pair lookups per 3-byte group with no intermediate wire copy; the base64 bytes are unchanged (#12146). Thanks to @joshuaswarren.
+
+- CUDA: Kolibri-1 keeps prompts as shared pool pages by default on paged loads with exact tails so turns resume at the saved row (TF_KV_SHARE=0 restores copies; Kolibri 1.1 stays opt-in) (#12130). Thanks to @jschmied.
+
+- test(server): media-job host tests wait for lease release in 1 ms sleep steps with a 2 s bound matching waitUnloaded instead of Thread.yield loops (#12216). Thanks to @Bizuayeu.
+
+- qwen3_5(cuda): store a pool lane's recurrent and tail state as pieces on any whole pages of its lease without requiring a contiguous run (#2939). Thanks to @jschmied.
+
+- perf(lanes): find suffix-graft candidates in one shared scan of the context instead of one scan per match length, stopping at the proposal cap as before; proposals are unchanged (11.2x-13.1x at 65,536 tokens with the default match length of 8) (#12152). Thanks to @joshuaswarren.
+
+- CI perf golden: a receipt whose checkpoint has no golden token hashes, or an entry that lists no prompt, now gets no `ci/perf-golden-hash` status and is named in the workflow log instead of turning red; broken receipts and hash mismatches stay red, and green still needs every receipt compared (#12207). Thanks to @Bizuayeu.
+
+## 1.5.0
+
+- perf(png): decode RGBA8 PNG rows that need no scatter (non-interlaced images and Adam7's last pass) by copying each unfiltered scanline straight into the output; decoded bytes are unchanged (#12148). Thanks to @joshuaswarren.
+
+- UE8M0 codec: plan, pack and decode scale rows 16 at a time with vectors and lookup tables, and check high-base deltas on the packed bytes; encoded bytes, errors and decoded rows are unchanged (#12138). Thanks to @joshuaswarren.
+
+- server(recipient_reply): thinking budget, thinking reserve and loop guard now act on Muse recipient replies: a thought is closed with `<|eom|><|start|>assistant` and its budget counts from the end of its ` to=self` header; replies that skip the thought, requests under a grammar, and models whose `<|eom|>` ends the reply are left alone (#12175). Thanks to @whes1015.
+
+- perf(qwen4): opt-in `TF_QWEN4_PLE_POPULATE=1` prefaults the mapped FP8 PLE n-gram table once at Linux CUDA load with `MADV_POPULATE_READ`; rows and tokens are unchanged, and it is refused by name with `TF_QWEN4_PLE_HOST_MIB` or `TF_PLE_READAHEAD=0` (#8441). Thanks to @jschmied.
+
+- Auto-Serve: measure inter-token latency per stream, snapshot lane latency state under lock, and report unproven governor evidence cleanly (#12165).
+
+- perf(server): avoid duplicate prompt encoding on auto cache lookup (-26.4% to -27.8%) (#12150). Thanks to @joshuaswarren.
+
+- perf(quant): SIMD tile decode and FWHT for fitq2 (1.93x-1.98x) (#12149). Thanks to @joshuaswarren.
+
+- perf(core): vectorize host BF16-to-F32 widening table path (1.52x-2.41x) (#12141). Thanks to @joshuaswarren.
+
+- Core KV pool: accelerate sparse retirement-range probes while preserving exact page selection and retirement holds (#12137). Thanks to @joshuaswarren.
+
+- Core sparse KV: cache per-query next slots and advance matching queries while preserving exact sparse read order and shared query masks (#12135). Thanks to @joshuaswarren.
+
+- Tokenizer: refresh only affected adjacent ByteLevel BPE pair candidates on short pieces while preserving exact merge rank and leftmost tie order (#12134). Thanks to @joshuaswarren.
+
+- perf(gguf): decode Q6_K embedding blocks directly to F32 (#12131). Thanks to @joshuaswarren.
+
+- perf(quant): stream words when widening affine codes (#12129). Thanks to @joshuaswarren.
+
+- perf(tokenizer): single-pass ASCII and UTF-8 o200k pre-tokenizer split (#12128). Thanks to @joshuaswarren.
+
+- perf(tokenizer): cache byte-level reply pieces at load (#12127). Thanks to @joshuaswarren.
+
+- Qwen3.5 CPU: fuse the gated delta recurrence into SIMD tiles with the same terms and reduction order (#12125). Thanks to @joshuaswarren.
+
+- Lanes: skip blocks of staged logit penalties that hold no entry for the row (#12124). Thanks to @joshuaswarren.
+
+- Picture: vectorize TIFF associated-alpha conversion with an exact fixed-point reciprocal (#12122). Thanks to @joshuaswarren.
+
+- Checkpoint: index direct-read tensors by layer so each layer read plans from its own group instead of scanning every shard (#12121). Thanks to @joshuaswarren.
+
+- GGUF: project dense FP16 weights four rows at a time on the CPU, keeping each row's FP64 column-order sum (#12120). Thanks to @joshuaswarren.
+
+- Prompt Cache: check the last token and splice usability before comparing whole prefixes in snapshot lookup (#12119). Thanks to @joshuaswarren.
+
+- quant: decode block-FP8 e4m3 codes through a 256-entry table in scale-block tiles, bit-identical to the scalar decode (#12118). Thanks to @joshuaswarren.
+
+- perf(kv): tile shared CPU attention over contiguous head columns with strict bit-exact accumulation (#12098). Thanks to @joshuaswarren.
+
+- **Server / Boot**: add default-off `--trace-boot` (`TF_BOOT_TRACE=1|json`) startup phase profiler and fail-closed startup/size ceiling gate (#11769)
+
+- cuda: serve Qwen4-35B-A3B ModelOpt NVFP4 on a single Volta (sm_70) GPU with BF16 activations and FP32 accumulation (`--no-drafts`), leaving all sm_80+ GPUs unchanged (#7660). Thanks to @jkyamog.
+
+- perf(vision): decode Qwen vision NVFP4 weights through a per-call table of the 256 x 16 scale-code bf16 products, bit-exact with the per-element products (#12091). Thanks to @joshuaswarren.
+
+- perf(cache): carry `prefix_matches` down radix-tree eviction walks instead of re-walking ancestors per state (#12096). Thanks to @joshuaswarren.
+
+- perf(prefill): initialize only the padding tail in `PackedPrefillBatch.build` with fused position/kv-offset fills (#12093). Thanks to @joshuaswarren.
+
+- perf(lanes): tile unmasked BF16 greedy row scans in 1024-word SIMD blocks with exact -0 normalization and first-ID tie preservation (#12092). Thanks to @joshuaswarren.
+
+- perf(sampling): apply the host repetition penalty for histories of at most 64 tokens over vocabularies of 65,536 or more through a fixed 128-slot table instead of allocating a vocabulary bitmap, bit-exact (#12090). Thanks to @joshuaswarren.
+
+- perf(json): write token-ID JSON in `ids_json.write` two decimal digits at a time into one preallocated buffer, byte-identical output (#12088). Thanks to @joshuaswarren.
+
+- perf(tfdelta): vectorize byte/bit-plane transposes, cache-line tiling, and zero-run scans, byte-identical output (#12087). Thanks to @joshuaswarren.
+
+- perf(nvfp4): decode mapped PLE rows in vector groups, bit-exact with `Table.gather` (#12086). Thanks to @joshuaswarren.
+
+- Metal: keep `tf_moe_select`'s single-pass top-k bit-exact on NaN logits by rerunning the ordered repeated scan for such rows and cover NaN plus `topk > 16` in the core glue contract (#11987).
+
+- perf(vulkan_tf): SIMD LBF11 codec and slice-by-8 CRC32 (1.70x-3.80x) (#12140). Thanks to @joshuaswarren.
+
+- Flash Next: pack lane scale pairs with a 4x4 vector transpose and tile lane weights in cache-sized strips, writing all-tiled runs straight into the output with unchanged packed bytes (#12154). Thanks to @joshuaswarren.
+
+- Server WebSocket: unmask payloads in 16-byte SIMD blocks while preserving exact key phase across chunks and scalar tails (#12139). Thanks to @joshuaswarren.
+
+- Decode: bit-exact BF16 integer-key argmax across decode backends (Refs #11478) (#12027).
+
+- Server (tool parsing): preserve valid namespaced tool calls and closing tags inside quoted string arguments (#12182).
+
+- Metal: fold Gemma 4 and MiniMax-M3 prompt attention into the shared core prompt-attention kernel with unchanged shaders (#12170). Thanks to @jsarv32.
+
+- CLI: require positive runtime evidence in `tensorfold verify` (returning UNPROVEN exit 3 when a check did not exercise its target path) and hash raw logprob candidate bytes (#12167).
+
+- Server: flush dangling MiniMax-M3 tool-call opener markers as plain text during streaming when no invoke tag follows (#12179).
+
+- Server: preserve per-entry reasoning boundary metadata across prompt-memo snapshots and sleep-wake handoffs (#12171).
+
+- Ling CPU: reuse widened SIMD weights across up to four matmul rows, with each row's arithmetic unchanged (#12123). Thanks to @joshuaswarren.
+
+- Tools: hash and compare all visible reply fields, stream-vs-whole parity (including reasoning-only streams), and positive draft acceptance in `exact_receipt.py` and `exact_restarts.py` (#12166).
+
+- server(recipient_reply): recover stuttered, damaged, and bare ATEM invoke openers in recipient replies; openers missing `>` or naming an unoffered last tool stay text (#12036). Thanks to @whes1015.
+
+- perf(server): narrow incremental stop-string scans to newly appended suffix boundaries (#12099). Thanks to @joshuaswarren.
+
+- muse_glimmer (CUDA): make the BF16 assistant's cuBLASLt plans before capturing the DFlash-2 context update, so small-row updates capture and replay instead of failing algorithm selection inside the capture (#12089). Thanks to @vonalbert-b.
+
+- perf(dsv41): reuse `prefillPrice` index growth priced at `full` across smaller adaptive prefill steps (#12097). Thanks to @joshuaswarren.
+
+- vulkan_tf: leave emulated cooperative matrices off by default on pre-Xe2 Intel iGPUs
+
+- Metal decode: vectorized bf16 argmax scan with integer-key simdgroup reduction (#11998).
+
+- **Prompt Cache**: Batch up to 16 text-only page prefix comparisons per `std.mem.eql` call in radix lookup (#12030).
+
+- **CLI & Server (`tfimage`)**: Wire `tensorfold image` build/inspect/verify CLI commands and live `serve` `.tfimage` checkpoint loading (#11983).
+
+- metal: share NaN-quieting round-to-even BF16 helper across EXL3 and Loop4-HC (#11971). Thanks to @jsarv32.
+
 - **DeepSeek-V4.1 CUDA**: Add piecewise CUDA graph capture and replay across SSD expert evictions without re-capture (#11690). Thanks to @lxman.
 
 - **HIP Serving**: Skip full-vocabulary penalty sweeps for short replies (`<= V/16`) with exact per-token deduplication (#12031).
@@ -170,7 +314,7 @@ muse_glimmer: import gpu_plan test through family module to fix test-muse-glimme
 
 - **Docs:** remove resolved issues and reconcile stale rows in `docs/known-issues.md` and `docs/optimization-ledger.md` (#11799).
 
-- **Core / Quantization:** add exact FP8/MXFP4/NVFP4/EXL3/TFQ3 universal dequant contract and 12-digest golden verifier (#11793)
+- **Core / Quantization:** add exact FP8/MXFP4/NVFP4/EXL3/TFQ universal dequant contract and 12-digest golden verifier (#11793)
 
 - **Lossless embedded metallib compression & zero-init TLS** (#11760) — deflates embedded Metal libraries at build time with byte-for-byte + XxHash64 round-trip verification (`5.8 MB -> 1.5 MB`) and zero-initializes `pass_metrics.mode` TLS to trim binary size and cold-boot overhead.
 
@@ -623,8 +767,6 @@ muse_glimmer: import gpu_plan test through family module to fix test-muse-glimme
 - Security: harden cluster TCP loopback auth and per-peer accept handling, Engram manifest no-follow path checks, pull size/piece/HTTPS-downgrade/range/digest guards, keyed /health redaction, JSON digit and GIF/BMP/TIFF pixel limits, MCP teardown thread joins, router capability model rewrites, and Kimi/drafter bounds (#11193)
 
 - Myelin UI: fix served-model graph inspection payload, prevent Hive-off/missing-field crashes, expose Hive config and daemon telemetry controls, and align chip/backend labels (69/69 UI tests).
-
-- qwen4: catalog ModelOpt NVFP4 routed experts and read one exactly past the OS file cache, the host half of a bounded expert cache (#11339). Thanks to @ThinkOffApp.
 
 - Myelin Hive worker: persist and re-verify Ed25519 signed vote envelopes on read, reject forged/tampered/revoked consensus and canonical edge cases, and document the canonical protocol for native Zig clients (30/30 Node tests).
 

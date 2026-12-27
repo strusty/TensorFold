@@ -44,7 +44,7 @@ pub const gemma4_glue = @embedFile("gemma4/glue.metal");
 /// Gemma 4 decode glue as the reg lane kernel's prologues and epilogue (families/gemma4/weights.zig).
 pub const gemma4_fused = @embedFile("gemma4/fused.metal");
 /// Gemma 4 prompt attention on the tensor units (families/gemma4/kernels.zig).
-pub const gemma4_prompt_attention = @embedFile("gemma4/prompt_attention.metal");
+pub const gemma4_prompt_attention = "#define TF_PROMPT_ATTENTION gemma_prompt_attention\n#define TF_HEAD_MAJOR 1\n" ++ prompt_attention_nax ++ "\n" ++ @embedFile("gemma4/prompt_attention.metal");
 /// The u32 copy kernels' macros (core/copy_u32.metal), ahead of the glue that instantiates them.
 pub const core_copy_u32 = @embedFile("core/copy_u32.metal");
 pub const lbf11_pack = @embedFile("core/lbf11_common.h") ++ @embedFile("core/lbf11_pack.metal");
@@ -102,13 +102,13 @@ pub const ozaki_int8_s8 = @embedFile("core/exl3_ozaki_int8_s8.metal");
 /// Ozaki-II dense int8 GEMM and constant-grid LUT unpack/encode.
 pub const ozaki_dense = @embedFile("core/exl3_ozaki_dense.metal");
 /// Exact int64/int96 small-row EXL3 mul1 kernels (pure Metal 3.2, rows = 1..N).
-pub const ozaki_small = @embedFile("core/exl3_ozaki_small.metal") ++ @embedFile("core/exl3_ozaki_small_fixup.metal") ++ @embedFile("core/exl3_ozaki_small_batch.metal");
+pub const ozaki_small = @embedFile("core/exl3_ozaki_small.metal") ++ @embedFile("core/exl3_ozaki_small_fixup.metal") ++ @embedFile("core/exl3_ozaki_small_batch.metal") ++ @embedFile("core/exl3_ozaki_small_pre.metal");
 /// Ozaki-II MoE radix-2048 B2 planner, rotate/encode, zero-sync fixup, and fused epilogues.
 pub const ozaki_moe = @embedFile("core/exl3_ozaki_moe.metal") ++ @embedFile("core/exl3_ozaki_moe_fuse.metal");
 /// Ozaki-II MoE radix-2048 B2 NAX GEMM kernels (h5/h6, BM=32/16, standard + high-exponent).
 pub const ozaki_moe_b2 = @embedFile("core/exl3_ozaki_moe_b2.metal");
 /// Pure Metal 3.2 exact int64/int96 small-row and decode routed MoE (h5/h6 mul1).
-pub const ozaki_moe_small = @embedFile("core/exl3_ozaki_moe_small.metal") ++ @embedFile("core/exl3_ozaki_moe_epilogue.metal");
+pub const ozaki_moe_small = @embedFile("core/exl3_ozaki_moe_small.metal") ++ @embedFile("core/exl3_ozaki_moe_small_multi.metal") ++ @embedFile("core/exl3_ozaki_moe_epilogue.metal");
 /// Metal 4 tensor-unit grouped MoE over disk-native expert descriptors, the same opt-in path.
 pub const core_exl3_tensorops_moe = @embedFile("core/exl3_tensorops_moe.metal") ++ @embedFile("core/exl3_tensorops_moe_mhalf.metal");
 /// The EXL3 projection with its 2-16 row bodies and the gate/up pair's SwiGLU (`core/exl3_rows.metal`).
@@ -116,6 +116,8 @@ pub const core_exl3_rows = core_exl3_projection ++ @embedFile("core/exl3_rows.me
 pub const core_exl3_small_m = core_exl3_rows ++ @embedFile("core/exl3_small_m.metal");
 /// Optional split-K walk library; never compiled by the default row or gate/up loader.
 pub const core_exl3_walk = core_exl3_projection ++ @embedFile("core/exl3_row_walk.metal") ++ @embedFile("core/exl3_rows_walk.metal");
+/// Shared NaN-quieting round-to-nearest-even FP32 -> BF16 bits helper (core/bf16_round.metal).
+const core_bf16_round = @embedFile("core/bf16_round.metal");
 /// Pure Metal 3.2 EXL3 fast dense, indirect-bucketed MoE (16-col W=8 and 128-col), SGMM, and fused MoE epilogues.
 pub const core_exl3_fast = @embedFile("core/exl3_fast_common.metal") ++
     "\n" ++ @embedFile("core/exl3_fast_dense.metal") ++
@@ -124,9 +126,9 @@ pub const core_exl3_fast = @embedFile("core/exl3_fast_common.metal") ++
     "\n" ++ @embedFile("core/exl3_fast_moe_rows.metal") ++
     "\n" ++ @embedFile("core/exl3_fast_moe128.metal") ++
     "\n" ++ @embedFile("core/exl3_fast_sgmm.metal") ++
-    "\n" ++ @embedFile("core/exl3_fast_epilogue.metal");
+    "\n" ++ inlined(@embedFile("core/exl3_fast_epilogue.metal"), "bf16_round.metal", core_bf16_round);
 /// Opt-in compensated TwoSum mul1 SWAR decode for one to eight rows, separate from default libraries.
-pub const core_exl3_fast_decode = @embedFile("core/exl3_fast_decode.metal");
+pub const core_exl3_fast_decode = inlined(@embedFile("core/exl3_fast_decode.metal"), "bf16_round.metal", core_bf16_round);
 /// Native EXL3 quantizer Metal kernels (FWHT, factored 65,536-state Viterbi, LDLQ update).
 pub const exl3_quant = @import("exl3_quant/sources.zig");
 pub const core_exlr8_projection = @embedFile("core/exlr8_codebooks.h") ++ @embedFile("core/exlr8_projection.metal");
@@ -375,7 +377,7 @@ const core_rms_norm = @embedFile("core/rms_norm.metal");
 /// MiniMax-M3 glue at transformers' roundings: norms, rotation, SwiGLU-OAI, router, indexer and attention.
 pub const minimax_m3_glue = core_affine_embed ++ @embedFile("core/bf16_argmax.metal") ++ inlined(@embedFile("minimax_m3/glue.metal"), "../core/rms_norm.metal", core_rms_norm);
 /// MiniMax-M3's prompt attention on the tensor units over each row's kept index blocks.
-pub const minimax_m3_attention_nax = @embedFile("minimax_m3/attention_nax.metal");
+pub const minimax_m3_attention_nax = "#define TF_PROMPT_ATTENTION mm_prompt_attention\n#define TF_BLOCK_BITMAP 1\n" ++ prompt_attention_nax;
 /// MiniMax-M3 DSpark drafter: norms, q/k into context rings, block attention, Markov chain and taps.
 pub const minimax_m3_dspark = inlined(@embedFile("minimax_m3/dspark.metal"), "../core/rms_norm.metal", core_rms_norm);
 /// MiniMax-M3 decode experts, after core_row_projection: sums expert by expert, each weight read once.
