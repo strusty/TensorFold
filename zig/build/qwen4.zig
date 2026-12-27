@@ -26,6 +26,7 @@ pub fn utqFusedGpu(b: *std.Build, target: std.Build.ResolvedTarget, engine: *std
 }
 pub fn steps(b: *std.Build, parent: *std.Build.Step) void {
     @import("qwen4_cuda_prefill_host.zig").steps(b, parent);
+    @import("qwen4_expert_source_host.zig").steps(b, parent);
     const fixture_compile = @import("qwen4_ngram_fixture.zig").steps(b); // checks device EXL3 support
     @import("qwen4_projection_order.zig").steps(b);
     // The Vulkan QSA PARTS loop's barrier-batching contract, pinned to the shader source.
