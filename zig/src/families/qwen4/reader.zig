@@ -17,9 +17,12 @@ pub const Reader = struct {
     /// The checkpoint maps a tensor on its first `get` and no shard whole (`lazyMaps`); row lookups read, not map.
     lazy: bool = false,
 
-    /// TF_QWEN4_LAZY_MAPS: 1 maps tensors one at a time; unset or blank is 0, except on iOS, where it is 1.
+    /// TF_QWEN4_LAZY_MAPS: 1 maps tensors one at a time; unset or blank is 0, except on iOS and Android, where it is 1
+    /// (a phone has no room for a whole-shard map beside the expert cache; measured 12-28 on the S26 Ultra:
+    /// PLE rows read 1.6 ms vs 1.9 ms per token, rss 1576 vs 1643 MB, same output sha).
     pub fn lazyMaps() !bool {
-        return @import("sys").environment.read(bool, "TF_QWEN4_LAZY_MAPS", @import("builtin").os.tag == .ios);
+        const bi = @import("builtin");
+        return @import("sys").environment.read(bool, "TF_QWEN4_LAZY_MAPS", bi.os.tag == .ios or bi.abi.isAndroid());
     }
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, c: *const cfg.Config, p: *cfg.Problem) !Reader {
         return openLayout(a, io, dir, c, .safetensors, p);

@@ -170,7 +170,7 @@ test "Qwen4 lazy maps: packed PLE shards and the routed embedding read the same 
 
 test "Qwen4 lazy maps: unset, the setting is off on every host but iOS, and Reader.open maps whole files" {
     if (@import("sys").getenv("TF_QWEN4_LAZY_MAPS") != null) return error.SkipZigTest;
-    try std.testing.expectEqual(@import("builtin").os.tag == .ios, try Reader.lazyMaps());
+    try std.testing.expectEqual(@import("builtin").os.tag == .ios or @import("builtin").abi.isAndroid(), try Reader.lazyMaps());
     if (@import("builtin").os.tag == .ios) return;
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
