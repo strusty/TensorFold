@@ -68,6 +68,12 @@ int tf_hmx_gemm_q2s_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t
     (void)a; (void)as; (void)b; (void)c; (void)cs; (void)co; (void)m; (void)k; (void)n; (void)gs;
     return -1;
 }
+size_t tf_hmx_moe_layer_q2s_bytes(uint32_t K, uint32_t mi) { (void)K; (void)mi; return 0; }
+void *tf_hmx_pack_moe_layer_q2s(const uint8_t *w, const uint8_t *s, uint32_t K, uint32_t mi) { (void)w; (void)s; (void)K; (void)mi; return NULL; }
+int tf_hmx_moe_layer_bf16(const uint16_t *a, const void *b, const float *gs, const float *w, uint16_t *o, uint32_t K, uint32_t mi) {
+    (void)a; (void)b; (void)gs; (void)w; (void)o; (void)K; (void)mi;
+    return -1;
+}
 void tf_hmx_free_weight(void *p) { (void)p; }
 int tf_hmx_gemm_q4_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t *c, uint32_t cs, uint32_t co, uint32_t m, uint32_t k, uint32_t n) {
     (void)a; (void)as; (void)b; (void)c; (void)cs; (void)co; (void)m; (void)k; (void)n;
@@ -486,13 +492,7 @@ void *tf_hmx_pack_q2_from_vk(const uint8_t *w_q2, uint32_t n_out, uint32_t k_in)
     return dst_base;
 }
 
-void *tf_hmx_pack_q2s_from_vk(const uint8_t *w_q2, const uint8_t *s_fp8, uint32_t n_out, uint32_t k_in) {
-    if (!g_ready || !p_rpcmem_alloc) return NULL;
-    size_t total = tf_hmx_q2s_bytes(n_out, k_in);
-    if (total == 0) return NULL;
-    uint8_t *dst_base = (uint8_t *)p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)total);
-    if (!dst_base) return NULL;
-
+static void pack_q2s_into(uint8_t *dst_base, const uint8_t *w_q2, const uint8_t *s_fp8, uint32_t n_out, uint32_t k_in) {
     uint32_t n_ntiles = n_out / 64u;
     uint32_t n_ktiles = k_in / 512u;
     size_t row_bytes = (size_t)k_in / 4u;       /* k_in/16 uint32 words per row */
@@ -531,6 +531,15 @@ void *tf_hmx_pack_q2s_from_vk(const uint8_t *w_q2, const uint8_t *s_fp8, uint32_
             out += 16384u;
         }
     }
+}
+
+void *tf_hmx_pack_q2s_from_vk(const uint8_t *w_q2, const uint8_t *s_fp8, uint32_t n_out, uint32_t k_in) {
+    if (!g_ready || !p_rpcmem_alloc) return NULL;
+    size_t total = tf_hmx_q2s_bytes(n_out, k_in);
+    if (total == 0) return NULL;
+    uint8_t *dst_base = (uint8_t *)p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)total);
+    if (!dst_base) return NULL;
+    pack_q2s_into(dst_base, w_q2, s_fp8, n_out, k_in);
     return dst_base;
 }
 
@@ -682,6 +691,104 @@ int tf_hmx_gemm_q2s_bf16(
     for (uint32_t r = 0; r < M; r++) {
         convert_fp16_to_bf16_row(C_bf16 + (size_t)r * c_row_stride_elems + c_col_offset, g_c_buf + (size_t)r * N, N);
     }
+    return 0;
+}
+
+
+size_t tf_hmx_moe_layer_q2s_bytes(uint32_t K, uint32_t mi) {
+    if ((K & 63u) != 0 || (K % 512u) != 0 || (mi & 63u) != 0 || mi == 0) return 0;
+    size_t g = tf_hmx_q2s_bytes(mi, K);
+    size_t d = tf_hmx_q2s_bytes(K, mi);
+    if (g == 0 || d == 0) return 0;
+    return 8u * (2u * g + d);
+}
+
+void *tf_hmx_pack_moe_layer_q2s(const uint8_t *w_q2_8, const uint8_t *s_fp8_8, uint32_t K, uint32_t mi) {
+    if (!g_ready || !p_rpcmem_alloc) return NULL;
+    size_t total = tf_hmx_moe_layer_q2s_bytes(K, mi);
+    if (total == 0) return NULL;
+    uint8_t *dst_base = (uint8_t *)p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)total);
+    if (!dst_base) return NULL;
+
+    size_t w_gate = (size_t)mi * (K / 16u) * 4u;
+    size_t w_down = (size_t)K * (mi / 16u) * 4u;
+    size_t s_gate = (size_t)mi * (K / 16u);
+    size_t s_down = (size_t)K * (mi / 16u);
+    size_t g_pack = tf_hmx_q2s_bytes(mi, K);
+    size_t d_pack = tf_hmx_q2s_bytes(K, mi);
+
+    const uint8_t *wp = w_q2_8;
+    const uint8_t *sp = s_fp8_8;
+    uint8_t *out = dst_base;
+    for (uint32_t e = 0; e < 8u; e++) {
+        pack_q2s_into(out, wp, sp, mi, K);            /* gate */
+        wp += w_gate; sp += s_gate; out += g_pack;
+        pack_q2s_into(out, wp, sp, mi, K);            /* up */
+        wp += w_gate; sp += s_gate; out += g_pack;
+        pack_q2s_into(out, wp, sp, K, mi);            /* down */
+        wp += w_down; sp += s_down; out += d_pack;
+    }
+    return dst_base;
+}
+
+int tf_hmx_moe_layer_bf16(
+    const uint16_t *A_bf16,
+    const void *B_q2s_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint16_t *OUT_bf16,
+    uint32_t K,
+    uint32_t mi
+) {
+    if (!B_q2s_rpcmem || !gs || !weights || !OUT_bf16) return -1;
+    if (!g_ready) {
+        if (tf_hmx_reconnect() != 0) return -1;
+    }
+    if ((K % 512u) != 0 || (mi & 63u) != 0 || mi == 0) return -2;
+    size_t b_bytes = tf_hmx_moe_layer_q2s_bytes(K, mi);
+    if (b_bytes == 0 || K > g_a_cap || K > g_c_cap) return -3;
+
+    for (uint32_t i = 0; i < K; i++) g_a_buf[i] = bf16_to_fp16(A_bf16[i]);
+
+    uint32_t primIn[7];
+    memset(primIn, 0, sizeof(primIn));
+    primIn[0] = K;              /* A_fp16 length */
+    primIn[1] = (uint32_t)b_bytes;
+    primIn[2] = 24u;            /* gs length */
+    primIn[3] = 8u;             /* weights length */
+    primIn[4] = K;
+    primIn[5] = mi;
+    primIn[6] = K;              /* OUT_fp16 length (skeleton asserts 28 bytes) */
+
+    remote_arg pra[6];
+    memset(pra, 0, sizeof(pra));
+    pra[0].buf.pv = primIn;
+    pra[0].buf.nLen = sizeof(primIn);
+    pra[1].buf.pv = g_a_buf;
+    pra[1].buf.nLen = K * 2u;
+    pra[2].buf.pv = (void *)B_q2s_rpcmem;
+    pra[2].buf.nLen = b_bytes;
+    pra[3].buf.pv = (void *)gs;
+    pra[3].buf.nLen = 24u * 4u;
+    pra[4].buf.pv = (void *)weights;
+    pra[4].buf.nLen = 8u * 4u;
+    pra[5].buf.pv = g_c_buf;
+    pra[5].buf.nLen = K * 2u;
+
+    int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 5, 5, 1, 0, 0), pra);
+    if (rc != 0) {
+        fprintf(stderr, "VK_HMX_MOE_INVOKE_ERR rc=0x%x - attempting FastRPC reconnect\n", rc);
+        if (tf_hmx_reconnect() == 0) {
+            rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 5, 5, 1, 0, 0), pra);
+        }
+        if (rc != 0) {
+            fprintf(stderr, "VK_HMX_MOE_INVOKE_FAIL_AFTER_RECONNECT rc=0x%x\n", rc);
+            g_ready = 0;
+            return rc;
+        }
+    }
+
+    for (uint32_t i = 0; i < K; i++) OUT_bf16[i] = fp16_to_bf16(g_c_buf[i]);
     return 0;
 }
 

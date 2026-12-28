@@ -108,6 +108,40 @@ int tf_hmx_gemm_q2_bf16(
     uint32_t N
 );
 
+
+/* Byte size of the packed 8-expert MoE layer blob for hidden K, intermediate mi. */
+size_t tf_hmx_moe_layer_q2s_bytes(uint32_t K, uint32_t mi);
+
+/*
+ * Pack 8 MoE experts (vk_engine 2-bit layout) into one rpcmem buffer for the
+ * fused moe_layer_q2s DSP method. Per expert: gate [mi x K], up [mi x K],
+ * down [K x mi]; w_q2_8 holds the raw 2-bit words of all 24 matrices back to
+ * back (each [n_out, k_in/16] uint32), s_fp8_8 the matching fp8 E4M3 scales
+ * (each [n_out, k_in/16] bytes), in gate, up, down order per expert.
+ * Returns an rpcmem pointer (free with tf_hmx_free_weight), or NULL.
+ */
+void *tf_hmx_pack_moe_layer_q2s(const uint8_t *w_q2_8, const uint8_t *s_fp8_8, uint32_t K, uint32_t mi);
+
+/*
+ * One fused MoE layer for a single token (M=1): 8 experts, gate/up/silu/down
+ * and the router-weighted sum in one FastRPC call.
+ *   A_bf16: 1 x K bf16 activations
+ *   B_q2s_rpcmem: packed blob from tf_hmx_pack_moe_layer_q2s
+ *   gs: 24 floats (gate/up/down per expert)
+ *   weights: 8 router weights
+ *   OUT_bf16: 1 x K bf16 output
+ * Returns 0 on success.
+ */
+int tf_hmx_moe_layer_bf16(
+    const uint16_t *A_bf16,
+    const void *B_q2s_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint16_t *OUT_bf16,
+    uint32_t K,
+    uint32_t mi
+);
+
 #ifdef __cplusplus
 }
 #endif

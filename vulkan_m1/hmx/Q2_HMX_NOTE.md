@@ -135,3 +135,62 @@ Old `gemm_q2` (8192 B tiles, no scale, scalar dequant) is unchanged.
 | 128 | 3.64e-3 | 1.76e-3 | 0.481 |
 
 Scalar gemm_q2s was 54 ms/call at M=4; vectorized 0.24 ms -> ~230x.
+
+## Fused MoE layer (moe_layer_q2s, method 5)
+
+One FastRPC call per layer per token: 8 experts, gate -> up -> silu(g)*u ->
+down -> sum_e w_e*y_e, all on the CDSP with a single HMX lock and one VTCM
+layout. Prototype only — not wired into vk_engine.zig.
+
+IDL:
+```
+AEEResult moe_layer_q2s(
+    in sequence<unsigned short> A_fp16,   // 1 x K
+    in sequence<octet> B_q2s,             // 8 experts, packed q2s tiles
+    in sequence<float> gs,                // 24 = 8 x (gate, up, down)
+    in sequence<float> weights,           // 8 router weights
+    in long K, in long mi,
+    rout sequence<unsigned short> OUT_fp16);
+```
+
+Blob layout: per expert `gate[mi x K] | up[mi x K] | down[K x mi]`, each matrix
+in the gemm_q2s 16,384-byte tile format (8,192 B vlut4 weights + 8,192 B fp16
+scales). Bytes for K=2048, mi=512: gate 524,288 + up 524,288 + down 524,288 =
+1,572,864 per expert, **12,582,912 B total** (the 9,437,184 B figure is the raw
+vk_engine layout — 262,144 w + 65,536 fp8 S per matrix; the DSP consumes the
+q2s tiles, where scales are unpacked to fp16, so the blob is 12.6 MB).
+FastRPC accepts it: one rpcmem_alloc(12,582,912) plus a single invoke with a
+12.6 MB in-buffer works.
+
+DSP: `hmx_prefill_moe_layer_q2s` — packs x once, then per expert
+  moe_gemm_m1(gate) + moe_gemm_m1(up) (M=1 GEMM = 8 n-tiles x 4 k-tiles,
+  dequant via `hvx_dequant_q2_tile_to_vtcm_scaled_vec`),
+  silu(g)*u in fp32 (scalar, 512 values; local `moe_exp`, no libm on the CDSP),
+  re-pack act into 32x512 tiles, moe_gemm_m1(down), accumulate w_e*y_e in fp32.
+Scalar <-> VTCM goes through 128-B aligned HVX vector copies (`hvx_load_bytes`
+/ `hvx_store_bytes`) because VTCM is HVX-access only; static .bss arrays in the
+`-nostdlib` skel fault at load time. `expf` is also unavailable there (an
+undefined `expf` makes the skel fail to open) — replaced by a 2^f polynomial.
+
+Bridge: `tf_hmx_moe_layer_q2s_bytes`, `tf_hmx_pack_moe_layer_q2s`,
+`tf_hmx_moe_layer_bf16` (bf16 in/out, gs/weights float arrays, method 5).
+Test: `test_hmx_moe.c` + `run_moe_ref.py` (random 8 experts, fp8 S in
+0..0x30 range, numpy fp32 reference).
+
+### Measured (S26 Ultra CDSP, K=2048, mi=512, M=1)
+
+| run | ms/layer | max rel err | rel RMS |
+|---|---|---|---|
+| 1 | 2.744 | 4.08e-3 | 2.17e-3 |
+| 2 | 2.729 | 4.08e-3 | 2.17e-3 |
+| 3 | 2.699 | 4.08e-3 | 2.17e-3 |
+
+PASS (< 1e-2). Residual is fp16 HMX accumulation + fp16 act round-trip.
+
+Extrapolation: 40 layers x 2.7 ms = **108 ms/token** for the MoE part alone,
+vs the current GPU path's ~62 ms/token total decode (16 tok/s). So the fused
+DSP layer is ~1.7x slower than the whole GPU decode. It is memory-bound:
+12.58 MB of weights read per token at 2.7 ms = 4.7 GB/s, i.e. the DSP is
+already at its DDR streaming limit and cannot win by compute changes — a win
+would need smaller packed weights (fp8 scales kept compressed instead of
+unpacked to fp16 halves the blob) or fewer expert bytes per token.
