@@ -5,6 +5,7 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 ## Unreleased
 
 - qwen4: catalog ModelOpt NVFP4 routed experts and read one exactly past the OS file cache, the host half of a bounded expert cache (#11339). Thanks to @ThinkOffApp.
+- fix(qwen4): support TF_QWEN4_PLE_POPULATE=1 for exact-BF16 packed PLE tables (#12362). Thanks to @cantkow.
 
 - Qwen4 Metal: release a stopped host after a reported command fault retires (#12345). Thanks to @plotarmordev.
 
