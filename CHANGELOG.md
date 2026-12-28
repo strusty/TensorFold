@@ -5,6 +5,15 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 ## Unreleased
 
 - qwen4: catalog ModelOpt NVFP4 routed experts and read one exactly past the OS file cache, the host half of a bounded expert cache (#11339). Thanks to @ThinkOffApp.
+
+- Harden chat-template recursion and UTF-8 validation, Qwen4 scale tensor size checks, tokenizer regex frame and file caps, Qwen27 slot 0 scope isolation, and server mailbox OOM handling (#12388).
+
+- flashnext: bit-exact Volta performance (qmmf, 1-warp experts, IPC P2P, TP=4 dense split) (#7888). Thanks to @jkyamog.
+
+- fix(qwen4): admit and load split per-expert BF16 MTP layer-0 weights (#12364). Thanks to @cantkow.
+
+- inkling2: stage CUDA text weights through two pinned windows (#12358). Thanks to @lotar.
+
 - fix(qwen4): support TF_QWEN4_PLE_POPULATE=1 for exact-BF16 packed PLE tables (#12362). Thanks to @cantkow.
 
 - Qwen4 Metal: release a stopped host after a reported command fault retires (#12345). Thanks to @plotarmordev.
