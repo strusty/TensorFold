@@ -13,5 +13,5 @@ cd "$OUT"
 CFLAGS="-mv81 -mhvx -mhvx-length=128B -mhmx -O3 -fPIC -I. -I$DIR -I$s/incs -I$s/incs/stddef -I$s/rtos/qurt/computev81/include/qurt"
 "$cc" $CFLAGS -c "$DIR/hmx_prefill_dsp.c" -o dsp.o
 "$cc" -mv81 -O2 -fPIC -I. -I"$s/incs" -I"$s/incs/stddef" -c hmx_prefill_skel.c -o skel.o
-"$cc" -mv81 -shared -nostdlib -o libhmx_prefill_skel.so dsp.o skel.o -lm
+"$cc" -mv81 -shared -nostdlib -Wl,-z,max-page-size=16384 -o libhmx_prefill_skel.so dsp.o skel.o -lm
 ls -l "$OUT/libhmx_prefill_skel.so"

@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
 CLI
 
 "$CLANG28" -O2 "$VK_OUT_DIR/chat_cli.c" \
-  -L "$VK_OUT_DIR" -ltensorfold_vulkan -Wl,-rpath,'$ORIGIN' \
+  -L "$VK_OUT_DIR" -ltensorfold_vulkan -Wl,-rpath,'$ORIGIN' -Wl,-z,max-page-size=16384 \
   -o "$VK_OUT_DIR/fold8-vk-chat"
 
 ls -lh "$VK_OUT_DIR/libtensorfold_vulkan.so" "$VK_OUT_DIR/fold8-vk-chat"
