@@ -73,6 +73,17 @@ static inline void hvx_store_rows_strided(__fp16 *dst, const uint8_t *src, uint3
     }
 }
 
+static inline void hvx_store_rows_strided_scaled(__fp16 *dst, const uint8_t *src, uint32_t N, uint32_t nrows, uint16_t gs_bits) {
+    HVX_Vector *vd = (HVX_Vector *)dst;
+    const HVX_Vector *vs = (const HVX_Vector *)src;
+    uint32_t stride_v = N >> 6;
+    HVX_Vector vg = Q6_Vh_vsplat_R(gs_bits);
+    for (uint32_t r = 0; r < nrows; r++) {
+        HVX_Vector v = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(vs[r], vg));
+        vd[(size_t)r * stride_v] = v;
+    }
+}
+
 static inline void hvx_dequant_q4_tile_to_vtcm(uint8_t *vtcm_b, const uint8_t *src_q4) {
     const HVX_Vector *src = (const HVX_Vector *)src_q4;
     const HVX_Vector v_mask0f = Q6_V_vsplat_R(0x0F0F0F0F);
@@ -124,6 +135,35 @@ static inline uint16_t q2_code_to_fp16(uint32_t b) {
  *   [n0 k0, n0 k1, n1 k0, n1 k1, ...].
  * src_q2: 8192 bytes = 64 rows (n) x 128 bytes (32 uint32 = 512 codes, k-major).
  */
+/* fp8 E4M3 (as shaders/common.glsl fp8_e4m3) -> fp16 bits, via float. */
+static inline uint16_t fp8_e4m3_to_fp16(uint8_t c) {
+    uint32_t e = ((uint32_t)c >> 3) & 15u;
+    uint32_t m = (uint32_t)c & 7u;
+    uint32_t sign = ((uint32_t)c & 128u) << 24;
+    uint32_t bits;
+    if (e == 15u && m == 7u) {
+        bits = 0x7fc00000u; /* NaN */
+    } else if (e == 0u) {
+        float f = (float)m * (1.0f / 512.0f);
+        uint32_t fb;
+        memcpy(&fb, &f, 4);
+        bits = fb | sign;
+    } else {
+        bits = sign | ((e + 120u) << 23) | (m << 20);
+    }
+    float fv;
+    memcpy(&fv, &bits, 4);
+    __fp16 h = (__fp16)fv;
+    uint16_t r;
+    memcpy(&r, &h, 2);
+    return r;
+}
+
+/*
+ * Scaled variant: src_s is 2048 bytes = 64 rows x 32 fp8 scales (row-major,
+ * row n block b covers k = 32*b..32*b+31 of the tile's 512-k slice).
+ * Effective weight = q2_val(code) * fp16(fp8_e4m3(S[row][k/16])).
+ */
 static void hvx_dequant_q2_tile_to_vtcm(uint8_t *vtcm_b, const uint8_t *src_q2) {
     for (uint32_t h = 0; h < 2u; h++) {
         uint8_t *dst_h = vtcm_b + (size_t)h * 32768u;
@@ -136,6 +176,36 @@ static void hvx_dequant_q2_tile_to_vtcm(uint8_t *vtcm_b, const uint8_t *src_q2) 
                 uint16_t v1 = q2_code_to_fp16((w >> (sh + 2u)) & 3u);
                 uint8_t *slot = dst_h + (size_t)kp * 128u + (size_t)nl * 4u;
                 *(uint32_t *)slot = (uint32_t)v0 | ((uint32_t)v1 << 16);
+            }
+        }
+    }
+}
+
+static void hvx_dequant_q2_tile_to_vtcm_scaled(uint8_t *vtcm_b, const uint8_t *src_q2, const uint8_t *src_s) {
+    for (uint32_t h = 0; h < 2u; h++) {
+        uint8_t *dst_h = vtcm_b + (size_t)h * 32768u;
+        for (uint32_t nl = 0; nl < 32u; nl++) {
+            uint32_t rn = h * 32u + nl;
+            const uint32_t *row = (const uint32_t *)(src_q2 + (size_t)rn * 128u);
+            const uint8_t *srow = src_s + (size_t)rn * 32u;
+            for (uint32_t kp = 0; kp < 256u; kp++) {
+                uint32_t w = row[kp >> 3];
+                uint32_t sh = (kp & 7u) * 4u;
+                uint16_t v0 = q2_code_to_fp16((w >> sh) & 3u);
+                uint16_t v1 = q2_code_to_fp16((w >> (sh + 2u)) & 3u);
+                uint16_t sb = fp8_e4m3_to_fp16(srow[kp >> 3]);
+                __fp16 s_h;
+                memcpy(&s_h, &sb, 2);
+                __fp16 h0, h1;
+                memcpy(&h0, &v0, 2);
+                memcpy(&h1, &v1, 2);
+                h0 = (__fp16)(h0 * s_h);
+                h1 = (__fp16)(h1 * s_h);
+                uint16_t o0, o1;
+                memcpy(&o0, &h0, 2);
+                memcpy(&o1, &h1, 2);
+                uint8_t *slot = dst_h + (size_t)kp * 128u + (size_t)nl * 4u;
+                *(uint32_t *)slot = (uint32_t)o0 | ((uint32_t)o1 << 16);
             }
         }
     }
@@ -472,6 +542,150 @@ int hmx_prefill_gemm_q2(
                 c_out + (size_t)row0 * (size_t)N + (size_t)ni * HMX_TILE_N,
                 vtcm_acc + (size_t)mi * c_tile_bytes,
                 (uint32_t)N, nrows
+            );
+        }
+    }
+
+    if (locked) {
+        if (g_lkind == LOCK_4) {
+            if (hmx_busy) *hmx_busy = 0U;
+            HAP_compute_res_hmx_unlock4(g_ctx_id, hmx_busy);
+        } else if (g_lkind == LOCK_3) {
+            if (hmx_mutex.unlock) hmx_mutex.unlock(hmx_mutex.mutex);
+            HAP_compute_res_hmx_unlock3(g_ctx_id, HAP_COMPUTE_RES_HMX_NON_SHARED, &hmx_mutex);
+        } else {
+            HAP_compute_res_hmx_unlock(g_ctx_id);
+        }
+    }
+    return rc;
+}
+
+int hmx_prefill_gemm_q2s(
+    const unsigned short *A_fp16, int A_fp16Len,
+    const unsigned char *B_q2s, int B_q2sLen,
+    unsigned short *C_fp16, int C_fp16Len,
+    int M, int K, int N, float gs
+) {
+    if (g_ctx_id == 0 || !g_vtcm) {
+        int dummy = 0;
+        int orc = hmx_prefill_open_session(&dummy);
+        if (orc != AEE_SUCCESS) return orc;
+    }
+    if (M <= 0 || M > 128 || K <= 0 || N <= 0 || (K % (int)K_TILE) != 0 || (N & 63)) return AEE_EBADPARM;
+
+    uint32_t n_ktiles = (uint32_t)K / K_TILE;
+    uint32_t n_mtiles = ((uint32_t)M + HMX_TILE_M - 1U) / HMX_TILE_M;
+    uint32_t n_ntiles = (uint32_t)N / HMX_TILE_N;
+    const size_t q2_tile_bytes = 10240U;
+    size_t need_q2 = (size_t)n_ntiles * (size_t)n_ktiles * q2_tile_bytes;
+    if (A_fp16Len < M * K || (size_t)B_q2sLen < need_q2 || C_fp16Len < M * N) return AEE_EBADPARM;
+
+    size_t a_tile_bytes = (size_t)HMX_TILE_M * K_TILE * sizeof(__fp16); /* 32 KB */
+    size_t a_all_bytes  = (size_t)n_ktiles * (size_t)n_mtiles * a_tile_bytes;
+    size_t b_tile_bytes = (size_t)K_TILE * HMX_TILE_N * sizeof(__fp16); /* 64 KB */
+    size_t c_tile_bytes = (size_t)HMX_TILE_M * HMX_TILE_N * sizeof(__fp16); /* 4 KB */
+
+    size_t off_a_tmp  = (a_all_bytes + 4095U) & ~4095U;
+    size_t off_b      = off_a_tmp + a_tile_bytes;
+    size_t off_scales = off_b + b_tile_bytes;
+    size_t off_c_hmx  = off_scales + 4096U;
+    size_t off_c_tmp  = off_c_hmx + c_tile_bytes;
+    size_t off_acc    = off_c_tmp + c_tile_bytes;
+    size_t total_vtcm = off_acc + (size_t)n_mtiles * c_tile_bytes;
+    if (total_vtcm > VTCM_REQ) return AEE_ENOMEMORY;
+
+    unsigned int *hmx_busy = NULL;
+    compute_res_hmx_mutex_t hmx_mutex;
+    memset(&hmx_mutex, 0, sizeof(hmx_mutex));
+    bool locked = false;
+    int rc = AEE_SUCCESS;
+
+    if (g_lkind == LOCK_4) {
+        rc = HAP_compute_res_hmx_lock4(g_ctx_id, &hmx_busy, 100000);
+        if (rc == AEE_SUCCESS && hmx_busy) { *hmx_busy = 1U; locked = true; }
+    } else if (g_lkind == LOCK_3) {
+        rc = HAP_compute_res_hmx_lock3(g_ctx_id, HAP_COMPUTE_RES_HMX_NON_SHARED, &hmx_mutex, 100000);
+        if (rc == AEE_SUCCESS && hmx_mutex.lock) { hmx_mutex.lock(hmx_mutex.mutex); locked = true; }
+    } else {
+        rc = HAP_compute_res_hmx_lock(g_ctx_id);
+        if (rc == AEE_SUCCESS) locked = true;
+    }
+    if (!locked) return rc != AEE_SUCCESS ? rc : AEE_EFAILED;
+
+    uint8_t *vtcm_a_all  = g_vtcm;
+    uint8_t *vtcm_a_tmp  = g_vtcm + off_a_tmp;
+    uint8_t *vtcm_b      = g_vtcm + off_b;
+    uint8_t *vtcm_scales = g_vtcm + off_scales;
+    uint8_t *vtcm_c_hmx  = g_vtcm + off_c_hmx;
+    uint8_t *vtcm_c_tmp  = g_vtcm + off_c_tmp;
+    uint8_t *vtcm_acc    = g_vtcm + off_acc;
+
+    hmx_mit_init_unit_scales(vtcm_scales);
+    hmx_mit_set_bias(vtcm_scales);
+
+    const uint8_t *b_base = (const uint8_t *)B_q2s;
+    __fp16 *c_out = (__fp16 *)C_fp16;
+
+    /* 1. Pack A[M x K] into VTCM HMX activation tiles (zero-padding rows >= M) */
+    for (uint32_t kti = 0; kti < n_ktiles; kti++) {
+        for (uint32_t mi = 0; mi < n_mtiles; mi++) {
+            uint8_t *dst_a = vtcm_a_all + ((size_t)kti * n_mtiles + mi) * a_tile_bytes;
+            for (uint32_t r = 0; r < HMX_TILE_M; r++) {
+                uint32_t row = mi * HMX_TILE_M + r;
+                uint8_t *dst_row = vtcm_a_tmp + (size_t)r * K_TILE * sizeof(__fp16);
+                if (row < (uint32_t)M) {
+                    const uint8_t *row_src = (const uint8_t *)((const __fp16 *)A_fp16
+                        + (size_t)row * (size_t)K + (size_t)kti * K_TILE);
+                    hvx_copy_128(dst_row, row_src, K_TILE * sizeof(__fp16));
+                } else {
+                    memset(dst_row, 0, K_TILE * sizeof(__fp16));
+                }
+            }
+            hmx_mit_interleave_act_32xK(dst_a, (const __fp16 *)vtcm_a_tmp, K_TILE);
+        }
+    }
+
+    /* 2. Stream Q2 B tiles -> HVX dequant into VTCM -> MIT HMX GEMM -> HVX accumulate */
+    const uint32_t n_sub_k = K_TILE / HMX_FP16_TILE_N_COLS; /* 16 */
+    size_t total_btiles = (size_t)n_ntiles * (size_t)n_ktiles;
+    for (uint32_t ni = 0; ni < n_ntiles; ni++) {
+        for (uint32_t kti = 0; kti < n_ktiles; kti++) {
+            size_t bt_idx = (size_t)ni * n_ktiles + kti;
+            if (bt_idx + 1 < total_btiles) {
+                const uint8_t *next_b = b_base + (bt_idx + 1) * q2_tile_bytes;
+                Q6_l2fetch_AP((void *)next_b, ((2560ULL << 32) | (2560ULL << 16) | 8ULL) & 0xFFFFFFFFFFFFULL);
+            }
+            {
+                const uint8_t *tile = b_base + bt_idx * q2_tile_bytes;
+                hvx_dequant_q2_tile_to_vtcm_scaled(vtcm_b, tile, tile + 8192U);
+            }
+
+            for (uint32_t mi = 0; mi < n_mtiles; mi++) {
+                uint8_t *a_tile = vtcm_a_all + ((size_t)kti * n_mtiles + mi) * a_tile_bytes;
+                uint8_t *acc_tile = vtcm_acc + (size_t)mi * c_tile_bytes;
+                uint8_t *deint_dst = (kti == 0) ? acc_tile : vtcm_c_tmp;
+
+                /* Two 32x32 HMX matmuls covering columns 0..31 and 32..63 */
+                hmx_mit_mpy_32x32(a_tile, vtcm_b,          vtcm_c_hmx,          n_sub_k);
+                hmx_mit_mpy_32x32(a_tile, vtcm_b + 32768U, vtcm_c_hmx + 2048U,  n_sub_k);
+                hmx_mit_deinterleave_32x64(deint_dst, vtcm_c_hmx, vtcm_c_hmx + 2048U);
+
+                if (kti > 0) {
+                    hvx_add_fp16_32x64(acc_tile, vtcm_c_tmp);
+                }
+            }
+        }
+        for (uint32_t mi = 0; mi < n_mtiles; mi++) {
+            uint32_t row0 = mi * HMX_TILE_M;
+            uint32_t nrows = (uint32_t)M - row0;
+            if (nrows > HMX_TILE_M) nrows = HMX_TILE_M;
+            __fp16 gsh = (__fp16)gs;
+            uint16_t gsb;
+            memcpy(&gsb, &gsh, 2);
+            hvx_store_rows_strided_scaled(
+                c_out + (size_t)row0 * (size_t)N + (size_t)ni * HMX_TILE_N,
+                vtcm_acc + (size_t)mi * c_tile_bytes,
+                (uint32_t)N, nrows, gsb
             );
         }
     }
