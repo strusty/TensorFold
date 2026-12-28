@@ -24,6 +24,22 @@ interface hmx_prefill {
 
     /* Release persistent VTCM context. */
     AEEResult close_session();
+
+    /*
+     * Compute C[M x N] = A[M x K] * dequant_q2(B_q2) on Hexagon v81 HMX.
+     * B_q2 is packed in HMX crouton Q2 layout: 8,192 bytes per 512x64 tile
+     * (64 rows x 128 bytes, row-major; 16 2-bit codes per little-endian uint32,
+     * weight i in bits 2*(i%16); codebook {+1.0772,+3.9342,-1.0772,-3.9342}).
+     * Supports 1 <= M <= 128, K % 512 == 0, N % 64 == 0.
+     */
+    AEEResult gemm_q2(
+        in sequence<unsigned short> A_fp16,
+        in sequence<octet> B_q2,
+        rout sequence<unsigned short> C_fp16,
+        in long M,
+        in long K,
+        in long N
+    );
 };
 
 #endif

@@ -9,6 +9,11 @@ size_t tf_hmx_q4_bytes(uint32_t n_out, uint32_t k_in) {
     return (size_t)(n_out / 64u) * (size_t)(k_in / 512u) * 20480u;
 }
 
+size_t tf_hmx_q2_bytes(uint32_t n_out, uint32_t k_in) {
+    if ((n_out & 63u) != 0 || (k_in % 512u) != 0) return 0;
+    return (size_t)(n_out / 64u) * (size_t)(k_in / 512u) * 8192u;
+}
+
 #ifndef __ANDROID__
 
 int tf_hmx_init(void) { return -1; }
@@ -17,6 +22,14 @@ void tf_hmx_shutdown(void) {}
 void *tf_hmx_pack_q4_from_vk(const uint8_t *w, const uint16_t *s, const uint16_t *b, uint32_t n, uint32_t k) {
     (void)w; (void)s; (void)b; (void)n; (void)k;
     return NULL;
+}
+void *tf_hmx_pack_q2_from_vk(const uint8_t *w, uint32_t n, uint32_t k) {
+    (void)w; (void)n; (void)k;
+    return NULL;
+}
+int tf_hmx_gemm_q2_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t *c, uint32_t cs, uint32_t co, uint32_t m, uint32_t k, uint32_t n) {
+    (void)a; (void)as; (void)b; (void)c; (void)cs; (void)co; (void)m; (void)k; (void)n;
+    return -1;
 }
 void tf_hmx_free_weight(void *p) { (void)p; }
 int tf_hmx_gemm_q4_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t *c, uint32_t cs, uint32_t co, uint32_t m, uint32_t k, uint32_t n) {
@@ -400,6 +413,105 @@ int tf_hmx_gemm_q4_bf16(
         }
         if (rc != 0) {
             fprintf(stderr, "VK_HMX_INVOKE_FAIL_AFTER_RECONNECT rc=0x%x\n", rc);
+            g_ready = 0;
+            return rc;
+        }
+    }
+
+    for (uint32_t r = 0; r < M; r++) {
+        convert_fp16_to_bf16_row(C_bf16 + (size_t)r * c_row_stride_elems + c_col_offset, g_c_buf + (size_t)r * N, N);
+    }
+    return 0;
+}
+
+void *tf_hmx_pack_q2_from_vk(const uint8_t *w_q2, uint32_t n_out, uint32_t k_in) {
+    if (!g_ready || !p_rpcmem_alloc) return NULL;
+    size_t total = tf_hmx_q2_bytes(n_out, k_in);
+    if (total == 0) return NULL;
+    uint8_t *dst_base = (uint8_t *)p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)total);
+    if (!dst_base) return NULL;
+
+    uint32_t n_ntiles = n_out / 64u;
+    uint32_t n_ktiles = k_in / 512u;
+    size_t row_bytes = (size_t)k_in / 4u; /* k_in/16 uint32 words per row */
+    uint8_t *out = dst_base;
+
+    for (uint32_t ni = 0; ni < n_ntiles; ni++) {
+        uint32_t n0 = ni * 64u;
+        for (uint32_t kti = 0; kti < n_ktiles; kti++) {
+            size_t k_off = (size_t)(kti * 512u / 16u) * 4u; /* 128-byte k-slice of 512 codes */
+            for (uint32_t nl = 0; nl < 64u; nl++) {
+                memcpy(out + (size_t)nl * 128u, w_q2 + (size_t)(n0 + nl) * row_bytes + k_off, 128u);
+            }
+            out += 8192u;
+        }
+    }
+    return dst_base;
+}
+
+int tf_hmx_gemm_q2_bf16(
+    const uint16_t *A_bf16,
+    uint32_t a_row_stride_elems,
+    const void *B_q2_rpcmem,
+    uint16_t *C_bf16,
+    uint32_t c_row_stride_elems,
+    uint32_t c_col_offset,
+    uint32_t M,
+    uint32_t K,
+    uint32_t N
+) {
+    if (!B_q2_rpcmem) return -1;
+    if (!g_ready) {
+        if (tf_hmx_reconnect() != 0) return -1;
+    }
+    if (M > 128u) {
+        for (uint32_t r0 = 0; r0 < M; r0 += 128u) {
+            uint32_t m = (M - r0 < 128u) ? (M - r0) : 128u;
+            int rc = tf_hmx_gemm_q2_bf16(A_bf16 + (size_t)r0 * a_row_stride_elems, a_row_stride_elems, B_q2_rpcmem,
+                                         C_bf16 + (size_t)r0 * c_row_stride_elems, c_row_stride_elems, c_col_offset,
+                                         m, K, N);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+    if (M == 0 || (K % 512u) != 0 || (N & 63u) != 0) return -2;
+    size_t a_len = (size_t)M * (size_t)K;
+    size_t c_len = (size_t)M * (size_t)N;
+    size_t q2_bytes = tf_hmx_q2_bytes(N, K);
+    if (a_len > g_a_cap || c_len > g_c_cap || q2_bytes == 0) return -3;
+
+    for (uint32_t r = 0; r < M; r++) {
+        convert_bf16_to_fp16_row(g_a_buf + (size_t)r * K, A_bf16 + (size_t)r * a_row_stride_elems, K);
+    }
+
+    uint32_t primIn[6];
+    primIn[0] = (uint32_t)a_len;
+    primIn[1] = (uint32_t)q2_bytes;
+    primIn[2] = (uint32_t)c_len;
+    primIn[3] = M;
+    primIn[4] = K;
+    primIn[5] = N;
+
+    remote_arg pra[4];
+    memset(pra, 0, sizeof(pra));
+    pra[0].buf.pv = primIn;
+    pra[0].buf.nLen = sizeof(primIn);
+    pra[1].buf.pv = g_a_buf;
+    pra[1].buf.nLen = a_len * 2u;
+    pra[2].buf.pv = (void *)B_q2_rpcmem;
+    pra[2].buf.nLen = q2_bytes;
+    pra[3].buf.pv = g_c_buf;
+    pra[3].buf.nLen = c_len * 2u;
+
+    /* method 3: open_session=0, gemm_q4=1, close_session=2, gemm_q2=3 */
+    int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 3, 3, 1, 0, 0), pra);
+    if (rc != 0) {
+        fprintf(stderr, "VK_HMX_Q2_INVOKE_ERR rc=0x%x - attempting FastRPC reconnect\n", rc);
+        if (tf_hmx_reconnect() == 0) {
+            rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 3, 3, 1, 0, 0), pra);
+        }
+        if (rc != 0) {
+            fprintf(stderr, "VK_HMX_Q2_INVOKE_FAIL_AFTER_RECONNECT rc=0x%x\n", rc);
             g_ready = 0;
             return rc;
         }
