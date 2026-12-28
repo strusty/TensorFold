@@ -2,7 +2,19 @@
 #include "common.glsl"
 
 // QSA decode attention (pos < 2048 dense exact) + sigmoid output gate.
-// Dispatch: (NQ, 1, 1) = (16, 1, 1) with 256 threads/group (1 thread per head_dim d=0..255).
+// Dispatch: (NQ, 1, 1) = (16, 1, 1) with 256 threads/group.
+//
+// The context is taken 256 tokens at a time, in three steps with two barriers per 256 tokens:
+//   1. thread i computes the whole query.key dot product of token t0+i (256 products, summed in the order below);
+//   2. thread 0 walks the 256 scores once and stores the running-softmax factors of each token;
+//   3. thread d adds the 256 weighted values of head dimension d.
+// The earlier version summed every token's products across the 256 threads through shared memory: ten barriers
+// per context token, which was most of the GPU time of a long chat on an Adreno 840 (129 ms of a 224 ms pass at
+// 2,138 tokens, Galaxy S26 Ultra, 28 Dec 2026).
+//
+// Bit-exact with that version: the dot product is still the binary tree that pairs d with d+128, then d with
+// d+64, ... then 0 with 1, and the softmax recurrence is unchanged. "precise" keeps the driver from fusing a
+// product into the sum that follows it.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };     // [NQ * HD]
@@ -19,36 +31,86 @@ layout(push_constant) uniform PC {
     float scale;// 1 / sqrt(256) = 0.0625
 } pc;
 
-shared float sh_dot[256];
+shared float sh_score[256];
+shared float sh_alpha[256];
+shared float sh_p[256];
+
+#define QK(i) (bf(Q[qb + (i)]) * bf(KC[kb + (i)]))
 
 void main() {
     uint d = gl_LocalInvocationID.x; // 0..255
     uint head = gl_WorkGroupID.x;    // 0..15
     uint kvh = head / (pc.nq / pc.nkv);
+    uint qb = head * pc.hd;
 
-    float qv = bf(Q[head * pc.hd + d]);
-    float m = -3.402823466e38;
+    float m = -3.402823466e38; // thread 0 only
     float l = 0.0;
     float acc = 0.0;
 
-    for (uint t = 0u; t < pc.ntok; ++t) {
-        uint kv_idx = (t * pc.nkv + kvh) * pc.hd + d;
-        float kv = bf(KC[kv_idx]);
-        sh_dot[d] = qv * kv;
-        barrier();
-        for (uint s = 128u; s > 0u; s >>= 1u) {
-            if (d < s) sh_dot[d] += sh_dot[d + s];
-            barrier();
+    for (uint t0 = 0u; t0 < pc.ntok; t0 += 256u) {
+        uint cnt = min(256u, pc.ntok - t0);
+
+        if (d < cnt) {
+            uint kb = ((t0 + d) * pc.nkv + kvh) * pc.hd;
+            precise float w[16];
+            for (uint x = 0u; x < 16u; ++x) {
+                precise float p0 = QK(x) + QK(x + 128u);
+                precise float p1 = QK(x + 64u) + QK(x + 192u);
+                precise float p2 = QK(x + 32u) + QK(x + 160u);
+                precise float p3 = QK(x + 96u) + QK(x + 224u);
+                precise float p4 = QK(x + 16u) + QK(x + 144u);
+                precise float p5 = QK(x + 80u) + QK(x + 208u);
+                precise float p6 = QK(x + 48u) + QK(x + 176u);
+                precise float p7 = QK(x + 112u) + QK(x + 240u);
+                precise float q0 = p0 + p1; // d, d+64
+                precise float q1 = p2 + p3; // d+32, d+96
+                precise float q2 = p4 + p5; // d+16, d+80
+                precise float q3 = p6 + p7; // d+48, d+112
+                precise float o0 = q0 + q1; // d, d+32
+                precise float o1 = q2 + q3; // d+16, d+48
+                w[x] = o0 + o1;             // d, d+16
+            }
+            precise float a0 = w[0] + w[8];
+            precise float a1 = w[1] + w[9];
+            precise float a2 = w[2] + w[10];
+            precise float a3 = w[3] + w[11];
+            precise float a4 = w[4] + w[12];
+            precise float a5 = w[5] + w[13];
+            precise float a6 = w[6] + w[14];
+            precise float a7 = w[7] + w[15];
+            precise float b0 = a0 + a4;
+            precise float b1 = a1 + a5;
+            precise float b2 = a2 + a6;
+            precise float b3 = a3 + a7;
+            precise float c0 = b0 + b2;
+            precise float c1 = b1 + b3;
+            precise float qk = c0 + c1;
+            sh_score[d] = qk * pc.scale;
         }
-        float score = sh_dot[0] * pc.scale;
         barrier();
-        float m_new = max(m, score);
-        float alpha = exp(m - m_new);
-        float p = exp(score - m_new);
-        float vv = bf(VC[kv_idx]);
-        acc = fma(acc, alpha, p * vv);
-        l = fma(l, alpha, p);
-        m = m_new;
+
+        if (d == 0u) {
+            for (uint k = 0u; k < cnt; ++k) {
+                float score = sh_score[k];
+                float m_new = max(m, score);
+                sh_alpha[k] = exp(m - m_new);
+                sh_p[k] = exp(score - m_new);
+                m = m_new;
+            }
+        }
+        barrier();
+
+        uint vb = (t0 * pc.nkv + kvh) * pc.hd + d;
+        uint vstep = pc.nkv * pc.hd;
+        for (uint k = 0u; k < cnt; ++k) {
+            float alpha = sh_alpha[k];
+            float p = sh_p[k];
+            float vv = bf(VC[vb + k * vstep]);
+            acc = fma(acc, alpha, p * vv);
+            l = fma(l, alpha, p);
+        }
+        // No barrier here: the next round writes sh_score first, which this step does not read, and thread 0
+        // writes sh_alpha and sh_p only after the next barrier, which every thread reaches after this loop.
     }
 
     float out_v = cut(acc / l);
