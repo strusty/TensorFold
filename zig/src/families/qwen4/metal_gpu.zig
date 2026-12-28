@@ -201,7 +201,6 @@ pub fn Gpu(comptime M: type) type {
         pub const suspendExl3Lru = pool_ops.suspendExl3Lru;
         pub const resumeExl3Lru = pool_ops.resumeExl3Lru;
         pub const usesExpertPool = pool_ops.usesExpertPool;
-        pub const expertPoolAlone = pool_ops.expertPoolAlone;
         pub const expertPoolLimit = pool_ops.expertPoolLimit;
         pub const expertPoolBytes = pool_ops.expertPoolBytes;
         pub const loadExpertPool = pool_ops.loadExpertPool;

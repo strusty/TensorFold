@@ -284,6 +284,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TENSORFOLD_RESTORE_PREFETCH` | release, tool, test | other |
 | `TENSORFOLD_RESTORE_PREFETCH_GIB` | release, tool, test | other |
 | `TENSORFOLD_RESTORE_PREFETCH_MS` | release, tool, test | other |
+| `TENSORFOLD_ROUTER_CALLER_KEY` | release, tool, test | other |
 | `TENSORFOLD_ROWS_RAM_CACHE_FLOOR_MIB` | release, tool, test | other |
 | `TENSORFOLD_ROWS_SECOND_SIGHT` | release, tool, test | other |
 | `TENSORFOLD_ROWS_SYNC` | release, tool, test | other |
@@ -572,6 +573,7 @@ equal the default path's, so replies and tokens can change. [Environment validat
 | `TF_DSV41_ROUTER_GROUP_ROT` | tool, test | other |
 | `TF_KV_COMPRESS_LOSSLESS` | release, tool, test | other |
 | `TF_NEMOCHONK_MOE_COMPACT` | release, tool | other |
+| `TF_SESSION_AUTO_PARK_MS` | release, tool, test | other |
 
 `TF_DSV41_PREPARED_ONLY=1` boots CUDA from verified prepared images and stored checkpoint metadata.
 It defaults to `0`. `TF_DSV41_PREPARED_KEY` selects one 64-digit hexadecimal folder key; without it exactly one

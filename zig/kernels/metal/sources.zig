@@ -16,6 +16,7 @@ pub const hy4_flash_rows = @embedFile("hy4_flash/rows.metal");
 pub const hy4_flash_expert_tiles = @embedFile("hy4_flash/expert_tiles.metal");
 pub const hy4_flash_mla_nax = @embedFile("hy4_flash/mla_nax.metal");
 pub const hy4_flash_mla_lists_nax = @embedFile("hy4_flash/mla_lists_nax.metal");
+pub const hy4_flash_index_scores_nax = @embedFile("hy4_flash/index_scores_nax.metal");
 pub const hy4_flash_route_rows = @embedFile("hy4_flash/route_rows.metal");
 pub const hy4_flash_engram = @embedFile("hy4_flash/engram.metal");
 pub const hy4_flash_affine_experts = @embedFile("hy4_flash/affine_experts.metal");
@@ -39,8 +40,10 @@ pub const qwen35_fused = @embedFile("qwen3_5/fused.metal");
 pub const kv_pages = @embedFile("core/kv_pages.h");
 /// Qwen3.5-2B's KV in pages of the core pool: its layout kernels' helpers, the page address, the paged kernels.
 pub const qwen35_paged = @embedFile("qwen3_5/layout.metal") ++ kv_pages ++ @embedFile("qwen3_5/paged.metal");
+/// Shared split-K attention merge accumulation (core/split_k_merge.metal), inlined into gemma4 and qwen3_5.
+const core_split_k_merge = @embedFile("core/split_k_merge.metal");
 /// Gemma 4 dense decode glue around the core lane projections (families/gemma4/kernels.zig).
-pub const gemma4_glue = @embedFile("gemma4/glue.metal");
+pub const gemma4_glue = inlined(@embedFile("gemma4/glue.metal"), "../core/split_k_merge.metal", core_split_k_merge);
 /// Gemma 4 decode glue as the reg lane kernel's prologues and epilogue (families/gemma4/weights.zig).
 pub const gemma4_fused = @embedFile("gemma4/fused.metal");
 /// Gemma 4 prompt attention on the tensor units (families/gemma4/kernels.zig).
@@ -541,3 +544,6 @@ pub const muse_glimmer_exl3_fuse = inlined(@embedFile("muse_glimmer/mg_exl3_fuse
 pub const muse_glimmer_ops = inlined(@embedFile("muse_glimmer/mg_ops.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_dflash2 = inlined(@embedFile("muse_glimmer/mg_dflash2.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_tree = inlined(@embedFile("muse_glimmer/mg_tree.metal"), "mg_common.h", mg_common_hdr);
+pub const muse_glimmer_tree_sample = inlined(@embedFile("muse_glimmer/mg_tree_sample.metal"), "mg_common.h", mg_common_hdr);
+pub const muse_glimmer_attn = inlined(@embedFile("muse_glimmer/mg_attn.metal"), "mg_common.h", mg_common_hdr);
+pub const core_sioq_hi6_lut64 = @embedFile("core/sioq_hi6_lut64.metal");

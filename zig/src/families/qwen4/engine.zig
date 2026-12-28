@@ -78,6 +78,7 @@ pub fn Engine(comptime G: type) type {
             e.c = try cfg.parse(a, e.config_text, p);
             e.stage = .config;
             _ = try admission.check(&e.c, G.kind, p);
+            try admission.checkBackendExl3(G.kind, b, &e.c, p);
             if (o.loops) |req| if (req < 1 or req > @import("loop4hc_config.zig").max_trained_passes_limit) return p.reject("--loops must be 1 through 4");
             var discovered = try loop_w.discover(a, io, dir, e.c.root);
             defer if (discovered) |*d| d.deinit(a);
@@ -144,8 +145,7 @@ pub fn Engine(comptime G: type) type {
             defer if (units) |*s| s.deinit();
             if (units) |s| e.expert_identity = s.identity;
             if (o.variant != null and !exlr8) return p.reject("--variant requires a Qwen4 EXLR8 release folder");
-            const use_pool = o.expert_cache_bytes > 0 and !use_exl3 and (if (@hasDecl(G, "usesExpertPool")) G.usesExpertPool(&e.reader) else false);
-            if (comptime @hasDecl(G, "expertPoolAlone")) if (use_pool) try G.expertPoolAlone(io, dir, use_fitq or packed_expert_bytes != null or units != null, hc_plan != null, p);
+            const use_pool = o.expert_cache_bytes > 0 and !use_exl3 and (if (@hasDecl(G, "usesExpertPool")) try G.usesExpertPool(&e.reader, io, dir, use_fitq or packed_expert_bytes != null or units != null, hc_plan != null, p) else false);
             const use_safetensors_moe = !use_exl3 and packed_expert_bytes == null and units == null and (if (@hasDecl(G, "usesSafetensorsMoe")) G.usesSafetensorsMoe(&e.reader, &e.c) else false);
             const use_bf16_moe = !use_exl3 and packed_expert_bytes == null and units == null and !use_safetensors_moe and (if (@hasDecl(G, "usesBf16Moe")) G.usesBf16Moe(&e.reader, &e.c) else false);
             const effective_cache_bytes: u64 = if (use_pool) (if (comptime @hasDecl(G, "expertPoolLimit")) try G.expertPoolLimit(&e.c, bytes, o, placement.embedding, p) else unreachable) else if (!use_fitq and use_exl3) try @import("metal_exl3_lru.zig").resolveCacheBytes(&e.c, G.kind, bytes, o, placement.embedding, p) else 0;

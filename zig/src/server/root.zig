@@ -21,8 +21,10 @@ pub const Server = server.Server;
 pub const Config = server.Config;
 
 test {
+    _ = @import("request_hardening_test.zig");
     _ = @import("responses_tool_thinking_test.zig");
     _ = @import("imprint_forget_test.zig");
+    _ = @import("session_park_live_test.zig");
     _ = @import("draft_hint_test.zig");
     _ = @import("cache_flush.zig");
     _ = @import("qwen4_release_assets_test.zig");
@@ -55,6 +57,8 @@ test {
     _ = @import("auth_scope_test.zig");
     _ = @import("family_sampling.zig");
     _ = @import("auth_scope_http_test.zig");
+    _ = @import("router_caller_test.zig");
+    _ = @import("file_acl.zig");
     _ = @import("page_headers_test.zig");
     _ = @import("request_id.zig");
     _ = @import("request_id_test.zig");
@@ -79,6 +83,7 @@ test {
     _ = @import("unread_test.zig");
     _ = @import("drain_test.zig");
     _ = @import("model_switch.zig");
+    _ = @import("sioq_switch_test.zig");
     _ = @import("model_switch_http_test.zig");
     _ = @import("model_switch_diagnostics_test.zig");
     _ = @import("keepalive_test.zig");
@@ -559,9 +564,6 @@ test {
 
 test {
     _ = @import("slide_pin_cli.zig");
-}
-
-test {
     _ = @import("slide_usage_live_test.zig");
     _ = @import("copy_codec.zig");
     _ = @import("tool_boilerplate_draft_test.zig");
@@ -574,9 +576,6 @@ test {
     _ = @import("responses_strict_test.zig");
     _ = @import("clamp_max_tokens_test.zig");
     _ = @import("sleep_wake_wiring_test.zig");
-}
-
-test {
     _ = @import("stream_tool_endpoint_test.zig");
     _ = @import("stream_tool_wire_test.zig");
     _ = @import("stream_tool_order_test.zig");
@@ -590,4 +589,8 @@ test {
     _ = @import("oecp_test.zig");
     _ = @import("server_gpa.zig");
     _ = @import("gguf_serve_test.zig");
+    _ = @import("unread_body_test.zig");
+    _ = @import("session_gate_test.zig");
+    _ = @import("session_json.zig");
+    _ = @import("session_files.zig");
 }

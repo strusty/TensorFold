@@ -31,8 +31,11 @@ pub fn expertPoolLimit(c: *const cfg.Config, base: u64, o: admission.Options, em
     const slack = try @import("metal_exl3_lru_layout.zig").budgetSlack(c, .metal, base, o, embedding, p);
     return @max(slack, try nvfp4.least(c, try admission.maxBatchRows(o)));
 }
-pub fn usesExpertPool(reader: *const Reader) bool {
-    return nvfp4.matches(reader);
+/// Only called with a limit set. A checkpoint the pool serves is refused by name when something beside it would route.
+pub fn usesExpertPool(reader: *const Reader, io: std.Io, dir: []const u8, other_experts: bool, cascade: bool, p: *cfg.Problem) !bool {
+    if (!nvfp4.matches(reader)) return false;
+    try expertPoolAlone(io, dir, other_experts, cascade, p);
+    return true;
 }
 pub fn expertPoolBytes(c: *const cfg.Config, rows: usize, limit: u64, p: *cfg.Problem) !usize {
     return nvfp4.bytes(c, rows, limit, p);

@@ -14,7 +14,6 @@ const auto = std.math.maxInt(u64);
 const Gpu = struct {
     pub const Storage = B;
     pub const kind: admission.Backend = .metal;
-    pub const expertPoolAlone = pool_ops.expertPoolAlone;
     pub const expertPoolLimit = pool_ops.expertPoolLimit;
     pub const usesExpertPool = pool_ops.usesExpertPool;
     pub const expertPoolBytes = pool_ops.expertPoolBytes;
