@@ -70,6 +70,31 @@ size_t tf_hmx_q2_bytes(uint32_t n_out, uint32_t k_in);
  */
 void *tf_hmx_pack_q2_from_vk(const uint8_t *w_q2, uint32_t n_out, uint32_t k_in);
 
+/* Byte size of a Q2+fp8-scale weight matrix: (N/64)*(K/512)*10240. */
+size_t tf_hmx_q2s_bytes(uint32_t n_out, uint32_t k_in);
+
+/*
+ * Same as tf_hmx_pack_q2_from_vk, but s_fp8 is the vk_engine fp8 E4M3 scale
+ * array for the same matrix: [n_out, k_in/16] bytes, one scale per 16-weight
+ * block. Each HMX tile becomes 10240 bytes: 8192 weight + 2048 scale
+ * (64 rows x 32 bytes for the tile's 512-k slice, row-major).
+ */
+void *tf_hmx_pack_q2s_from_vk(const uint8_t *w_q2, const uint8_t *s_fp8, uint32_t n_out, uint32_t k_in);
+
+/* C_bf16 = gs * A_bf16 @ (dequant_q2(W) * S)^T on Hexagon v81 HMX. */
+int tf_hmx_gemm_q2s_bf16(
+    const uint16_t *A_bf16,
+    uint32_t a_row_stride_elems,
+    const void *B_q2s_rpcmem,
+    uint16_t *C_bf16,
+    uint32_t c_row_stride_elems,
+    uint32_t c_col_offset,
+    uint32_t M,
+    uint32_t K,
+    uint32_t N,
+    float gs
+);
+
 /* C_bf16[M x N] = A_bf16[M x K] @ dequant_q2(W)^T on Hexagon v81 HMX (no fp8 block scale yet). */
 int tf_hmx_gemm_q2_bf16(
     const uint16_t *A_bf16,
