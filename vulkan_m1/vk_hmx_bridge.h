@@ -59,6 +59,30 @@ int tf_hmx_gemm_q4_bf16(
     uint32_t N
 );
 
+/* Byte size required for a Q2 (2-bit) HMX weight matrix of shape [N_out x K_in] (K%512==0, N%64==0). */
+size_t tf_hmx_q2_bytes(uint32_t n_out, uint32_t k_in);
+
+/*
+ * Allocate ION rpcmem buffer and repack a vk_engine 2-bit expert matrix
+ * (w_q2: [n_out, k_in/16] little-endian uint32, 16 codes per word, weight i at
+ * bits 2*(i%16), codebook {+1.0772,+3.9342,-1.0772,-3.9342}) into HMX crouton
+ * Q2 tiles (8192 bytes per 512x64 tile). Returns rpcmem pointer, or NULL.
+ */
+void *tf_hmx_pack_q2_from_vk(const uint8_t *w_q2, uint32_t n_out, uint32_t k_in);
+
+/* C_bf16[M x N] = A_bf16[M x K] @ dequant_q2(W)^T on Hexagon v81 HMX (no fp8 block scale yet). */
+int tf_hmx_gemm_q2_bf16(
+    const uint16_t *A_bf16,
+    uint32_t a_row_stride_elems,
+    const void *B_q2_rpcmem,
+    uint16_t *C_bf16,
+    uint32_t c_row_stride_elems,
+    uint32_t c_col_offset,
+    uint32_t M,
+    uint32_t K,
+    uint32_t N
+);
+
 #ifdef __cplusplus
 }
 #endif
