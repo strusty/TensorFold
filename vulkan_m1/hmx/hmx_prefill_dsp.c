@@ -135,35 +135,6 @@ static inline uint16_t q2_code_to_fp16(uint32_t b) {
  *   [n0 k0, n0 k1, n1 k0, n1 k1, ...].
  * src_q2: 8192 bytes = 64 rows (n) x 128 bytes (32 uint32 = 512 codes, k-major).
  */
-/* fp8 E4M3 (as shaders/common.glsl fp8_e4m3) -> fp16 bits, via float. */
-static inline uint16_t fp8_e4m3_to_fp16(uint8_t c) {
-    uint32_t e = ((uint32_t)c >> 3) & 15u;
-    uint32_t m = (uint32_t)c & 7u;
-    uint32_t sign = ((uint32_t)c & 128u) << 24;
-    uint32_t bits;
-    if (e == 15u && m == 7u) {
-        bits = 0x7fc00000u; /* NaN */
-    } else if (e == 0u) {
-        float f = (float)m * (1.0f / 512.0f);
-        uint32_t fb;
-        memcpy(&fb, &f, 4);
-        bits = fb | sign;
-    } else {
-        bits = sign | ((e + 120u) << 23) | (m << 20);
-    }
-    float fv;
-    memcpy(&fv, &bits, 4);
-    __fp16 h = (__fp16)fv;
-    uint16_t r;
-    memcpy(&r, &h, 2);
-    return r;
-}
-
-/*
- * Scaled variant: src_s is 2048 bytes = 64 rows x 32 fp8 scales (row-major,
- * row n block b covers k = 32*b..32*b+31 of the tile's 512-k slice).
- * Effective weight = q2_val(code) * fp16(fp8_e4m3(S[row][k/16])).
- */
 static void hvx_dequant_q2_tile_to_vtcm(uint8_t *vtcm_b, const uint8_t *src_q2) {
     for (uint32_t h = 0; h < 2u; h++) {
         uint8_t *dst_h = vtcm_b + (size_t)h * 32768u;
@@ -181,31 +152,57 @@ static void hvx_dequant_q2_tile_to_vtcm(uint8_t *vtcm_b, const uint8_t *src_q2) 
     }
 }
 
-static void hvx_dequant_q2_tile_to_vtcm_scaled(uint8_t *vtcm_b, const uint8_t *src_q2, const uint8_t *src_s) {
+/*
+ * Scaled Q2 dequant, tile = 16384 bytes (see hmx_prefill.idl gemm_q2s):
+ *   0..8191 weights: per half h, group g (16 k), 128 B at h*4096+g*128;
+ *     halfword 2n+kk = 8 codes for k=16g+2kp+kk at bits 2kp.
+ *   8192..16383 fp16 scales: same h,g,n,kk indexing.
+ * Output vector index 8g+kp, halfword 2n+kk.
+ */
+static void hvx_dequant_q2_tile_to_vtcm_scaled(uint8_t *vtcm_b, const uint8_t *src_q2s) {
     for (uint32_t h = 0; h < 2u; h++) {
         uint8_t *dst_h = vtcm_b + (size_t)h * 32768u;
-        for (uint32_t nl = 0; nl < 32u; nl++) {
-            uint32_t rn = h * 32u + nl;
-            const uint32_t *row = (const uint32_t *)(src_q2 + (size_t)rn * 128u);
-            const uint8_t *srow = src_s + (size_t)rn * 32u;
-            for (uint32_t kp = 0; kp < 256u; kp++) {
-                uint32_t w = row[kp >> 3];
-                uint32_t sh = (kp & 7u) * 4u;
-                uint16_t v0 = q2_code_to_fp16((w >> sh) & 3u);
-                uint16_t v1 = q2_code_to_fp16((w >> (sh + 2u)) & 3u);
-                uint16_t sb = fp8_e4m3_to_fp16(srow[kp >> 3]);
-                __fp16 s_h;
-                memcpy(&s_h, &sb, 2);
-                __fp16 h0, h1;
-                memcpy(&h0, &v0, 2);
-                memcpy(&h1, &v1, 2);
-                h0 = (__fp16)(h0 * s_h);
-                h1 = (__fp16)(h1 * s_h);
-                uint16_t o0, o1;
-                memcpy(&o0, &h0, 2);
-                memcpy(&o1, &h1, 2);
-                uint8_t *slot = dst_h + (size_t)kp * 128u + (size_t)nl * 4u;
-                *(uint32_t *)slot = (uint32_t)o0 | ((uint32_t)o1 << 16);
+        const uint16_t *wt = (const uint16_t *)(src_q2s + (size_t)h * 4096u);
+        const uint16_t *st = (const uint16_t *)(src_q2s + 8192u + (size_t)h * 4096u);
+        for (uint32_t g = 0; g < 32u; g++) {
+            for (uint32_t kp = 0; kp < 8u; kp++) {
+                uint16_t *slot = (uint16_t *)(dst_h + (size_t)(8u * g + kp) * 128u);
+                for (uint32_t n = 0; n < 32u; n++) {
+                    for (uint32_t kk = 0; kk < 2u; kk++) {
+                        uint16_t hw = wt[g * 64u + 2u * n + kk];
+                        uint16_t s = st[g * 64u + 2u * n + kk];
+                        uint16_t c = q2_code_to_fp16((hw >> (2u * kp)) & 3u);
+                        __fp16 f, sh;
+                        memcpy(&f, &c, 2);
+                        memcpy(&sh, &s, 2);
+                        f = (__fp16)(f * sh);
+                        uint16_t o;
+                        memcpy(&o, &f, 2);
+                        slot[2u * n + kk] = o;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Vectorized: vlut4 decodes 64 halfwords (8 codes each) at a time. */
+static void hvx_dequant_q2_tile_to_vtcm_scaled_vec(uint8_t *vtcm_b, const uint8_t *src_q2s) {
+    const uint64_t cb64 = (uint64_t)0x3c4fu | ((uint64_t)0x43deu << 16)
+                        | ((uint64_t)0xbc4fu << 32) | ((uint64_t)0xc3deu << 48);
+    for (uint32_t h = 0; h < 2u; h++) {
+        HVX_Vector *dst_h = (HVX_Vector *)(vtcm_b + (size_t)h * 32768u);
+        const HVX_Vector *wt = (const HVX_Vector *)(src_q2s + (size_t)h * 4096u);
+        const HVX_Vector *st = (const HVX_Vector *)(src_q2s + 8192u + (size_t)h * 4096u);
+        for (uint32_t g = 0; g < 32u; g++) {
+            HVX_Vector t = wt[g];
+            HVX_Vector sc = st[g];
+            for (uint32_t k = 0; k < 8u; k++) {
+                HVX_Vector idx = Q6_Vh_vlut4_VuhPh(t, cb64);
+                HVX_Vector r = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(idx, sc));
+                dst_h[8u * g + (7u - k)] = r;
+                HVX_Vector t2 = Q6_Vh_vadd_VhVh(t, t);
+                t = Q6_Vh_vadd_VhVh(t2, t2);
             }
         }
     }
@@ -576,7 +573,7 @@ int hmx_prefill_gemm_q2s(
     uint32_t n_ktiles = (uint32_t)K / K_TILE;
     uint32_t n_mtiles = ((uint32_t)M + HMX_TILE_M - 1U) / HMX_TILE_M;
     uint32_t n_ntiles = (uint32_t)N / HMX_TILE_N;
-    const size_t q2_tile_bytes = 10240U;
+    const size_t q2_tile_bytes = 16384U;
     size_t need_q2 = (size_t)n_ntiles * (size_t)n_ktiles * q2_tile_bytes;
     if (A_fp16Len < M * K || (size_t)B_q2sLen < need_q2 || C_fp16Len < M * N) return AEE_EBADPARM;
 
@@ -655,10 +652,7 @@ int hmx_prefill_gemm_q2s(
                 const uint8_t *next_b = b_base + (bt_idx + 1) * q2_tile_bytes;
                 Q6_l2fetch_AP((void *)next_b, ((2560ULL << 32) | (2560ULL << 16) | 8ULL) & 0xFFFFFFFFFFFFULL);
             }
-            {
-                const uint8_t *tile = b_base + bt_idx * q2_tile_bytes;
-                hvx_dequant_q2_tile_to_vtcm_scaled(vtcm_b, tile, tile + 8192U);
-            }
+            hvx_dequant_q2_tile_to_vtcm_scaled_vec(vtcm_b, b_base + bt_idx * q2_tile_bytes);
 
             for (uint32_t mi = 0; mi < n_mtiles; mi++) {
                 uint8_t *a_tile = vtcm_a_all + ((size_t)kti * n_mtiles + mi) * a_tile_bytes;

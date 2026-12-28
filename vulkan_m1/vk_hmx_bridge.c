@@ -16,7 +16,30 @@ size_t tf_hmx_q2_bytes(uint32_t n_out, uint32_t k_in) {
 
 size_t tf_hmx_q2s_bytes(uint32_t n_out, uint32_t k_in) {
     if ((n_out & 63u) != 0 || (k_in % 512u) != 0) return 0;
-    return (size_t)(n_out / 64u) * (size_t)(k_in / 512u) * 10240u;
+    return (size_t)(n_out / 64u) * (size_t)(k_in / 512u) * 16384u;
+}
+
+static inline uint16_t tf_fp8_e4m3_to_fp16(uint8_t c) {
+    uint32_t e = ((uint32_t)c >> 3) & 15u;
+    uint32_t m = (uint32_t)c & 7u;
+    uint32_t sign = ((uint32_t)c & 128u) << 24;
+    uint32_t bits;
+    if (e == 15u && m == 7u) {
+        bits = 0x7fc00000u;
+    } else if (e == 0u) {
+        float f = (float)m * (1.0f / 512.0f);
+        uint32_t fb;
+        memcpy(&fb, &f, 4);
+        bits = fb | sign;
+    } else {
+        bits = sign | ((e + 120u) << 23) | (m << 20);
+    }
+    float fv;
+    memcpy(&fv, &bits, 4);
+    __fp16 h = (__fp16)fv;
+    uint16_t r;
+    memcpy(&r, &h, 2);
+    return r;
 }
 
 #ifndef __ANDROID__
@@ -32,14 +55,15 @@ void *tf_hmx_pack_q2_from_vk(const uint8_t *w, uint32_t n, uint32_t k) {
     (void)w; (void)n; (void)k;
     return NULL;
 }
-int tf_hmx_gemm_q2_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t *c, uint32_t cs, uint32_t co, uint32_t m, uint32_t k, uint32_t n) {
-    (void)a; (void)as; (void)b; (void)c; (void)cs; (void)co; (void)m; (void)k; (void)n;
-    return -1;
-}
 void *tf_hmx_pack_q2s_from_vk(const uint8_t *w, const uint8_t *s, uint32_t n, uint32_t k) {
     (void)w; (void)s; (void)n; (void)k;
     return NULL;
 }
+int tf_hmx_gemm_q2_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t *c, uint32_t cs, uint32_t co, uint32_t m, uint32_t k, uint32_t n) {
+    (void)a; (void)as; (void)b; (void)c; (void)cs; (void)co; (void)m; (void)k; (void)n;
+    return -1;
+}
+
 int tf_hmx_gemm_q2s_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t *c, uint32_t cs, uint32_t co, uint32_t m, uint32_t k, uint32_t n, float gs) {
     (void)a; (void)as; (void)b; (void)c; (void)cs; (void)co; (void)m; (void)k; (void)n; (void)gs;
     return -1;
@@ -478,15 +502,33 @@ void *tf_hmx_pack_q2s_from_vk(const uint8_t *w_q2, const uint8_t *s_fp8, uint32_
     for (uint32_t ni = 0; ni < n_ntiles; ni++) {
         uint32_t n0 = ni * 64u;
         for (uint32_t kti = 0; kti < n_ktiles; kti++) {
-            size_t k_off = (size_t)(kti * 512u / 16u) * 4u;
-            for (uint32_t nl = 0; nl < 64u; nl++) {
-                memcpy(out + (size_t)nl * 128u, w_q2 + (size_t)(n0 + nl) * row_bytes + k_off, 128u);
+            uint16_t *wt = (uint16_t *)out;
+            uint16_t *st = (uint16_t *)(out + 8192u);
+            for (uint32_t h = 0; h < 2u; h++) {
+                for (uint32_t g = 0; g < 32u; g++) {
+                    size_t wbase = (size_t)h * 2048u + (size_t)g * 64u; /* halfword idx */
+                    for (uint32_t n = 0; n < 32u; n++) {
+                        uint32_t row = n0 + h * 32u + n;
+                        const uint8_t *wrow = w_q2 + (size_t)row * row_bytes
+                                            + (size_t)kti * 128u; /* 512 codes = 128 B */
+                        uint16_t s = tf_fp8_e4m3_to_fp16(
+                            s_fp8[(size_t)row * s_row_bytes + (size_t)kti * 32u + g]);
+                        for (uint32_t kk = 0; kk < 2u; kk++) {
+                            uint16_t hw = 0;
+                            for (uint32_t kp = 0; kp < 8u; kp++) {
+                                uint32_t k = 16u * g + 2u * kp + kk; /* 0..511 in tile */
+                                uint32_t byte = k >> 2;               /* 4 codes per byte */
+                                uint32_t sh = (k & 3u) * 2u;
+                                uint32_t code = (wrow[byte] >> sh) & 3u;
+                                hw |= (uint16_t)(code << (2u * kp));
+                            }
+                            wt[wbase + 2u * n + kk] = hw;
+                            st[wbase + 2u * n + kk] = s;
+                        }
+                    }
+                }
             }
-            out += 8192u;
-            for (uint32_t nl = 0; nl < 64u; nl++) {
-                memcpy(out + (size_t)nl * 32u, s_fp8 + (size_t)(n0 + nl) * s_row_bytes + (size_t)kti * 32u, 32u);
-            }
-            out += 2048u;
+            out += 16384u;
         }
     }
     return dst_base;
