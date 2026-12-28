@@ -4,7 +4,7 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
-- qwen4: catalog ModelOpt NVFP4 routed experts and read one exactly past the OS file cache, the host half of a bounded expert cache (#11339). Thanks to @ThinkOffApp.
+- **Qwen4 CUDA lone-stream DFlash2 pricing with `--parallel > 1`**: apply configured `TF_QWEN4_DFLASH_PRICES_MS` lone-round prices when multiple slots are allocated while keeping shared rounds unpriced (#12413).
 
 - Harden chat-template recursion and UTF-8 validation, Qwen4 scale tensor size checks, tokenizer regex frame and file caps, Qwen27 slot 0 scope isolation, and server mailbox OOM handling (#12388).
 
@@ -124,6 +124,8 @@ fix(dist,metal): target macOS 26.2 for Metal 4.0 cooperative-input metallibs (fi
 - core(audio): share convolution windows across resampling phases (credit @joshuaswarren)
 
 - core(tokenizer): rank wide SentencePiece Unigram trie edges with 256-bit bitmaps (credit @joshuaswarren)
+
+- qwen4: catalog ModelOpt NVFP4 routed experts and read one exactly past the OS file cache, the host half of a bounded expert cache (#11339). Thanks to @ThinkOffApp.
 
 - qwen4(metal): run ModelOpt NVFP4 routed experts from a bounded pool on `core/fsr`, within `native_admission.Options.expert_cache_bytes`; tokens and logits are the same at every limit, and with the option unset nothing changes (#6714). Thanks to @ThinkOffApp.
 
