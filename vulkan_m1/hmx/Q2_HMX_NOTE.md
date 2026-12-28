@@ -103,3 +103,35 @@ thing to vectorize next; the HMX part itself is 2 x 32x32 matmuls per k-tile.
    cache already gives you `w_stride`-strided slot pointers to feed
    `tf_hmx_pack_q2_from_vk` (or a streaming variant that packs directly into an
    rpcmem tile ring).
+
+## gemm_q2s: fp8 E4M3 per-16-block scales + global gs (commit c4fd06375, updated)
+
+Method index 4, same args as gemm_q2 plus `in float gs`. Tile = **16,384 bytes**:
+
+- bytes 0..8191: 2-bit weights in the **vlut4 layout**: per half h (n rows
+  32h..32h+31), 32 groups g (each group = 16 k values, 8 k-pairs), 128 B at
+  `h*4096 + g*128`. Halfword `2n+kk` holds the 8 codes for
+  `k = 16*g + 2*kp + kk` (kp=0..7) at bits `2*kp`.
+- bytes 8192..16383: fp16 scales (fp8 E4M3 decoded on the host), same h,g
+  indexing: halfword `2n+kk` = scale of row n block g.
+- Tile count = (N/64)*(K/512); total = 327,680 B for N=512, K=2048
+  (2x the unscaled q2 stream: 8192 weight + 8192 fp16 scale per tile).
+- DSP `hvx_dequant_q2_tile_to_vtcm_scaled_vec`: one 128-B vector load of codes,
+  8 x (`vlut4` 4-entry fp16 table + qf16 vmpy by the scale vector) -> 8 VTCM
+  vectors per group. HMX kernels unchanged. gs applied in the store
+  (`hvx_store_rows_strided_scaled`).
+
+Scalar fallback `hvx_dequant_q2_tile_to_vtcm_scaled` kept for reference.
+Old `gemm_q2` (8192 B tiles, no scale, scalar dequant) is unchanged.
+
+### Measured (S26 Ultra CDSP, K=2048 N=512, random fp8 S + gs=1.653)
+
+| M | max rel | rel RMS | ms/call (vec) |
+|---|---|---|---|
+| 1 | 2.63e-3 | 1.85e-3 | 0.319 |
+| 4 | 2.67e-3 | 1.75e-3 | 0.240 |
+| 8 | 2.36e-3 | 1.70e-3 | 0.340 |
+| 32 | 3.92e-3 | 1.83e-3 | 0.362 |
+| 128 | 3.64e-3 | 1.76e-3 | 0.481 |
+
+Scalar gemm_q2s was 54 ms/call at M=4; vectorized 0.24 ms -> ~230x.

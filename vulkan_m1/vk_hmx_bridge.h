@@ -70,14 +70,14 @@ size_t tf_hmx_q2_bytes(uint32_t n_out, uint32_t k_in);
  */
 void *tf_hmx_pack_q2_from_vk(const uint8_t *w_q2, uint32_t n_out, uint32_t k_in);
 
-/* Byte size of a Q2+fp8-scale weight matrix: (N/64)*(K/512)*10240. */
+/* Byte size of a Q2+scale weight matrix: (N/64)*(K/512)*16384. */
 size_t tf_hmx_q2s_bytes(uint32_t n_out, uint32_t k_in);
 
 /*
  * Same as tf_hmx_pack_q2_from_vk, but s_fp8 is the vk_engine fp8 E4M3 scale
  * array for the same matrix: [n_out, k_in/16] bytes, one scale per 16-weight
- * block. Each HMX tile becomes 10240 bytes: 8192 weight + 2048 scale
- * (64 rows x 32 bytes for the tile's 512-k slice, row-major).
+ * block. Each HMX tile becomes 16384 bytes in the transposed vlut4 layout
+ * (see hmx_prefill.idl gemm_q2s): 8192 weight + 8192 fp16 scales.
  */
 void *tf_hmx_pack_q2s_from_vk(const uint8_t *w_q2, const uint8_t *s_fp8, uint32_t n_out, uint32_t k_in);
 

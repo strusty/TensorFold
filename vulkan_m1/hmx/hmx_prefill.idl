@@ -44,10 +44,15 @@ interface hmx_prefill {
     /*
      * Same as gemm_q2, plus the vk_engine fp8 E4M3 per-16-block scale S and
      * the per-projection global fp32 scale gs (C is multiplied by gs).
-     * B_q2s tile = 8192 bytes of 2-bit weights (as gemm_q2) followed by
-     * 2048 bytes of fp8 scales: 64 rows x 32 blocks, row-major; block b
-     * covers k = 32*b .. 32*b+31 of the tile's 512-k slice (scale index
-     * k/16). Tile size = 10240 bytes, count = (N/64)*(K/512).
+     * B_q2s tile = 16384 bytes, laid out for the HVX vlut4 dequant:
+     *   bytes 0..8191: weights, per half h (n rows 32h..32h+31), 32 groups g
+     *     (each group covers 16 k values, 8 k-pairs): 128 bytes at
+     *     h*4096 + g*128; halfword i = 2*n+kk (n=0..31, kk=0..1) holds the
+     *     8 2-bit codes for k = 16*g + 2*kp + kk (kp=0..7) at bits 2*kp.
+     *   bytes 8192..16383: fp16 scales (fp8 E4M3 already decoded on the
+     *     host), per half h, group g: 64 halfwords at 8192 + h*4096 + g*128,
+     *     halfword 2*n+kk = scale of row n block g. Effective weight =
+     *     q2_val(code) * scale. Tile count = (N/64)*(K/512).
      */
     AEEResult gemm_q2s(
         in sequence<unsigned short> A_fp16,
