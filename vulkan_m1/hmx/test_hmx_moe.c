@@ -1,0 +1,84 @@
+/* Standalone fused-MoE-layer test: 8 Q2 experts (gate/up/down) + gs + router
+ * weights + bf16 x -> bf16 OUT on the CDSP, in one FastRPC call.
+ *
+ * usage: test_hmx_moe <w_q2_8.bin> <s_fp8_8.bin> <a_bf16.bin> <gs.f32> <w.f32>
+ *                     <K> <mi> <out_bf16.bin>
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <time.h>
+#include "vk_hmx_bridge.h"
+
+static void *slurp(const char *path, size_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "open %s failed\n", path); return NULL; }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void *p = malloc((size_t)n);
+    if (!p) { fclose(f); return NULL; }
+    if (fread(p, 1, (size_t)n, f) != (size_t)n) { free(p); fclose(f); return NULL; }
+    fclose(f);
+    *len = (size_t)n;
+    return p;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 9) {
+        fprintf(stderr, "usage: %s <w_q2_8.bin> <s_fp8_8.bin> <a_bf16.bin> <gs.f32> <w.f32> <K> <mi> <out_bf16.bin>\n", argv[0]);
+        return 2;
+    }
+    uint32_t K = (uint32_t)atoi(argv[6]);
+    uint32_t mi = (uint32_t)atoi(argv[7]);
+
+    size_t wlen = 0, slen = 0, alen = 0, glen = 0, rlen = 0;
+    uint8_t *w = (uint8_t *)slurp(argv[1], &wlen);
+    uint8_t *s = (uint8_t *)slurp(argv[2], &slen);
+    uint16_t *a = (uint16_t *)slurp(argv[3], &alen);
+    float *gs = (float *)slurp(argv[4], &glen);
+    float *wt = (float *)slurp(argv[5], &rlen);
+    if (!w || !s || !a || !gs || !wt) return 3;
+    if (wlen < 8u * (2u * (size_t)mi * (K / 16u) * 4u + (size_t)K * (mi / 16u) * 4u)) {
+        fprintf(stderr, "w_q2_8.bin too small: %zu\n", wlen); return 3;
+    }
+    if (slen < 8u * (2u * (size_t)mi * (K / 16u) + (size_t)K * (mi / 16u))) {
+        fprintf(stderr, "s_fp8_8.bin too small: %zu\n", slen); return 3;
+    }
+    if (alen < (size_t)K * 2u || glen < 24u * 4u || rlen < 8u * 4u) {
+        fprintf(stderr, "a/gs/w too small\n"); return 3;
+    }
+
+    if (tf_hmx_init() != 0) { fprintf(stderr, "tf_hmx_init failed\n"); return 4; }
+
+    size_t blob = tf_hmx_moe_layer_q2s_bytes(K, mi);
+    void *b = tf_hmx_pack_moe_layer_q2s(w, s, K, mi);
+    if (!b) { fprintf(stderr, "tf_hmx_pack_moe_layer_q2s failed\n"); return 5; }
+    fprintf(stderr, "packed moe blob: %zu bytes (expect %zu) K=%u mi=%u\n", blob, blob, K, mi);
+
+    uint16_t *out = (uint16_t *)calloc((size_t)K, 2);
+    if (!out) return 6;
+
+    int rc = tf_hmx_moe_layer_bf16(a, b, gs, wt, out, K, mi);
+    fprintf(stderr, "tf_hmx_moe_layer_bf16 rc=%d\n", rc);
+    if (rc != 0) return 7;
+
+    for (int it = 0; it < 5; it++) tf_hmx_moe_layer_bf16(a, b, gs, wt, out, K, mi);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (int it = 0; it < 50; it++) tf_hmx_moe_layer_bf16(a, b, gs, wt, out, K, mi);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double ms = ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6) / 50.0;
+    fprintf(stderr, "Q2_MOE_LAYER_TIME K=%u mi=%u %.3f ms/layer\n", K, mi, ms);
+
+    FILE *fo = fopen(argv[8], "wb");
+    if (!fo) { fprintf(stderr, "open out failed\n"); return 8; }
+    fwrite(out, 2, (size_t)K, fo);
+    fclose(fo);
+
+    tf_hmx_free_weight(b);
+    tf_hmx_shutdown();
+    free(w); free(s); free(a); free(gs); free(wt); free(out);
+    return 0;
+}

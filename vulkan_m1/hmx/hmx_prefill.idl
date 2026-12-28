@@ -63,6 +63,28 @@ interface hmx_prefill {
         in long N,
         in float gs
     );
+
+    /*
+     * Fused Qwen4 MoE layer for M=1 (decode): 8 experts, gate/up/silu/down and
+     * the router-weighted sum, one FastRPC call.
+     *   A_fp16: 1 x K (bf16 values in fp16 slots is NOT done here; fp16)
+     *   B_q2s:  8 experts packed back to back, each expert =
+     *           gate [mi x K] + up [mi x K] + down [K x mi] in the gemm_q2s
+     *           16384-byte tile layout (tile = 8192 w + 8192 fp16 scale).
+     *   gs:     24 floats, gs[3*e + 0/1/2] = gate/up/down global scale.
+     *   weights: 8 router weights (bf16 values widened to float on the host).
+     *   K = hidden (2048), mi = expert intermediate (512).
+     *   OUT_fp16: 1 x K.
+     */
+    AEEResult moe_layer_q2s(
+        in sequence<unsigned short> A_fp16,
+        in sequence<octet> B_q2s,
+        in sequence<float> gs,
+        in sequence<float> weights,
+        in long K,
+        in long mi,
+        rout sequence<unsigned short> OUT_fp16
+    );
 };
 
 #endif
