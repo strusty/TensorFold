@@ -93,7 +93,7 @@ Read by the library (`vk_engine.zig`, `vk_android_chat.zig`):
 | `TF_VK_Q4_LM` | `0` or `1`: 4-bit weights for the output head alone; follows `TF_VK_Q4` when unset |
 | `TF_VK_MTP` | `0` turns the draft head off even when its file is present |
 | `TF_VK_MTP_DEPTH` | Tokens the draft head drafts ahead, 1 to 3 (default 1). Above 1 needs 4-bit dense weights and `TF_VK_EXP_BITS=2` (experts repacked to 2 bits, which changes the results) |
-| `TF_VK_CACHE_MB` | Expert cache size in MB (256 to 4608); unset, it is sized from `/proc/meminfo` when the model opens, less what a `TF_VK_MAX_CTX` above 2048 and the `TF_VK_PREFIX_CACHE_MB` budget set at that time can take. A value given here is used as it is |
+| `TF_VK_CACHE_MB` | Expert cache size in MB (256 to 7680); unset, it is sized from `/proc/meminfo` when the model opens, less what a `TF_VK_MAX_CTX` above 2048 and the `TF_VK_PREFIX_CACHE_MB` budget set at that time can take. A value given here is used as it is |
 | `TF_VK_EVICT` | `lru` evicts the least recently used expert; the default weighs how often each was used |
 | `TF_VK_IO_MODE` | `pread` reads experts through the page cache; the default is `O_DIRECT` |
 | `TF_VK_IO_THREADS` | Expert reader threads, 1 to 16 (default 8) |

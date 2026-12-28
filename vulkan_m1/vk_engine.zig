@@ -2652,7 +2652,9 @@ const ChunkPrefill = struct {
 
 pub fn envCacheMb() ?usize {
     if (std.c.getenv("TF_VK_CACHE_MB")) |env| {
-        if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @max(@as(usize, 256), @min(v, 4608)) else |_| {}
+        // Up to 7680 MB, the most safeCacheMb itself picks (a 16 GB phone with 2-bit experts): until now a caller
+        // that set the size, as the app does, could not ask for more than 4608.
+        if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @max(@as(usize, 256), @min(v, 7680)) else |_| {}
     }
     return null;
 }
