@@ -500,6 +500,7 @@ void *tf_hmx_pack_q2_from_vk(const uint8_t *w_q2, uint32_t n_out, uint32_t k_in)
 }
 
 static uint8_t g_ev_tab[256], g_od_tab[256];
+static uint16_t g_s_tab[256];
 static int g_ev_ready = 0;
 static void init_ev_tab(void) {
     for (uint32_t b = 0; b < 256u; b++) {
@@ -510,14 +511,16 @@ static void init_ev_tab(void) {
             else        ev |= (uint8_t)(c << (2u * (i >> 1)));
         }
         g_ev_tab[b] = ev; g_od_tab[b] = od;
+        g_s_tab[b] = tf_fp8_e4m3_to_fp16((uint8_t)b);
     }
     g_ev_ready = 1;
 }
 
 /* Pack one matrix (n_out x k_in) from vk_engine's [row, k/16] uint32 q2 words and
- * [row, k/16] fp8 scales into 16384-B HMX tiles. Each 128-byte (h,g) row of the
- * weight and scale half is assembled on the stack and stored in one go (ION
- * memory is uncached, so per-halfword stores are ~8x slower). */
+ * [row, k/16] fp8 scales into 16384-B HMX tiles. The source is read sequentially
+ * (one 32-row x 128-B weight block and 32-row x 32-B scale block per k-tile,
+ * staged in L1), then each 128-byte (h,g) output row is written with one store
+ * (ION memory is uncached, per-halfword stores are ~8x slower). */
 static void pack_q2s_into(uint8_t *dst_base, const uint8_t *w_q2, const uint8_t *s_fp8, uint32_t n_out, uint32_t k_in) {
     uint32_t n_ntiles = n_out / 64u;
     uint32_t n_ktiles = k_in / 512u;
@@ -525,6 +528,8 @@ static void pack_q2s_into(uint8_t *dst_base, const uint8_t *w_q2, const uint8_t 
     size_t s_row_bytes = (size_t)k_in / 16u;
     if (!g_ev_ready) init_ev_tab();
     uint8_t *out = dst_base;
+    uint8_t wblk[32 * 128] __attribute__((aligned(64)));
+    uint8_t sblk[32 * 32] __attribute__((aligned(64)));
 
     for (uint32_t ni = 0; ni < n_ntiles; ni++) {
         uint32_t n0 = ni * 64u;
@@ -532,24 +537,25 @@ static void pack_q2s_into(uint8_t *dst_base, const uint8_t *w_q2, const uint8_t 
             uint16_t *wt = (uint16_t *)out;
             uint16_t *st = (uint16_t *)(out + 8192u);
             for (uint32_t h = 0; h < 2u; h++) {
+                uint32_t r0 = n0 + h * 32u;
+                for (uint32_t r = 0; r < 32u; r++) {
+                    memcpy(wblk + r * 128u, w_q2 + (size_t)(r0 + r) * row_bytes + (size_t)kti * 128u, 128);
+                    memcpy(sblk + r * 32u, s_fp8 + (size_t)(r0 + r) * s_row_bytes + (size_t)kti * 32u, 32);
+                }
                 for (uint32_t g = 0; g < 32u; g++) {
-                    size_t wbase = (size_t)h * 2048u + (size_t)g * 64u;
                     uint16_t wl[64], sl[64];
                     for (uint32_t n = 0; n < 32u; n++) {
-                        uint32_t row = n0 + h * 32u + n;
-                        const uint8_t *wrow = w_q2 + (size_t)row * row_bytes + (size_t)kti * 128u + 4u * g;
-                        uint8_t b0 = wrow[0], b1 = wrow[1], b2 = wrow[2], b3 = wrow[3];
-                        uint16_t ev = (uint16_t)g_ev_tab[b0] | ((uint16_t)g_ev_tab[b1] << 4)
-                                    | ((uint16_t)g_ev_tab[b2] << 8) | ((uint16_t)g_ev_tab[b3] << 12);
-                        uint16_t od = (uint16_t)g_od_tab[b0] | ((uint16_t)g_od_tab[b1] << 4)
-                                    | ((uint16_t)g_od_tab[b2] << 8) | ((uint16_t)g_od_tab[b3] << 12);
-                        uint16_t s = tf_fp8_e4m3_to_fp16(
-                            s_fp8[(size_t)row * s_row_bytes + (size_t)kti * 32u + g]);
-                        wl[2u * n] = ev; wl[2u * n + 1u] = od;
+                        const uint8_t *wp = wblk + n * 128u + 4u * g;
+                        uint8_t b0 = wp[0], b1 = wp[1], b2 = wp[2], b3 = wp[3];
+                        wl[2u * n] = (uint16_t)g_ev_tab[b0] | ((uint16_t)g_ev_tab[b1] << 4)
+                                   | ((uint16_t)g_ev_tab[b2] << 8) | ((uint16_t)g_ev_tab[b3] << 12);
+                        wl[2u * n + 1u] = (uint16_t)g_od_tab[b0] | ((uint16_t)g_od_tab[b1] << 4)
+                                        | ((uint16_t)g_od_tab[b2] << 8) | ((uint16_t)g_od_tab[b3] << 12);
+                        uint16_t s = g_s_tab[sblk[n * 32u + g]];
                         sl[2u * n] = s; sl[2u * n + 1u] = s;
                     }
-                    memcpy(wt + wbase, wl, 128);
-                    memcpy(st + wbase, sl, 128);
+                    memcpy(wt + (size_t)h * 2048u + (size_t)g * 64u, wl, 128);
+                    memcpy(st + (size_t)h * 2048u + (size_t)g * 64u, sl, 128);
                 }
             }
             out += 16384u;
