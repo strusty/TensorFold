@@ -42,11 +42,14 @@ write_libc 28 "$VK_OUT_DIR/libc28.txt"
   -femit-bin="$VK_OUT_DIR/libtensorfold_vulkan.so"
 
 # A small command-line chat that calls the library the way an app's JNI bridge does: one process, one turn per argument.
+# An argument starting with @ names a file holding the messages JSON: a 32k-token prompt is ~150 KB and
+# the kernel refuses an argv that long (E2BIG), so long prompts have to come from a file.
 cat > "$VK_OUT_DIR/chat_cli.c" <<'CLI'
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 extern int tf_chat_generate_messages(const char*, const uint8_t*, size_t, void(*)(void*, const uint8_t*, size_t), void*);
 static size_t prev_len = 0;
 static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
@@ -57,12 +60,23 @@ static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
     }
     prev_len = n;
 }
+static char *slurp(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "cannot open %s\n", path); return NULL; }
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *b = malloc((size_t)n + 1);
+    if (!b || fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return NULL; }
+    b[n] = 0; fclose(f); return b;
+}
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: fold8-vk-chat <model_dir> <messages_json> [messages_json_turn2]\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: fold8-vk-chat <model_dir> <messages_json|@file> [messages_json_turn2|@file]\n"); return 2; }
     for (int i = 2; i < argc; ++i) {
         prev_len = 0;
         fprintf(stderr, "\n=== TURN %d ===\n", i - 1);
-        int rc = tf_chat_generate_messages(argv[1], (const uint8_t*)argv[i], strlen(argv[i]), on_tok, NULL);
+        char *buf = NULL; const char *msg = argv[i];
+        if (argv[i][0] == '@') { buf = slurp(argv[i] + 1); if (!buf) return 2; msg = buf; }
+        int rc = tf_chat_generate_messages(argv[1], (const uint8_t*)msg, strlen(msg), on_tok, NULL);
+        free(buf);
         fprintf(stdout, "\n");
         if (rc != 0) return rc;
     }
