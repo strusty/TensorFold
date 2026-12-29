@@ -418,3 +418,22 @@ Step 3 — fp16 in/out (no host bf16<->fp16 pass, no VkBuf staging):
 Memory: 1.57 MB per packed slot; default cap 512 = 768 MB (rpcmem/ION).
 Pack cost per blob is the same (~0.55-0.94 ms), so the p2200 saving is roughly
 (min(distinct slots used, 512+evictions) x 0.6 ms) vs the old ~22,448 packs.
+
+### Phone measurement at pack cap 512 (s23-p2200-on, 11:22 EST, same env as s1-p2200-on)
+
+`VK_PREFILL_HMX_MOE on: ... pack_cap=512 slots (max 768 MB)`
+
+| run | prefill_ms | c_moe routed | calls | pack_ms | packs | evicts |
+|---|---|---|---|---|---|---|
+| GPU (s1-p2200-off) | 20,079 | 141 | - | - | - | - |
+| HMX pre-change (s1-p2200-on) | 56,183 | 13,525 | 22,448 | 20,920 (8,213+7,540+5,267) | 22,448 | - |
+| HMX pack-once, cap 512 | 58,590 | 9,142 (last chunk) | 22,448 | 21,135 (8,162+7,654+5,319) | 20,926 | 11,108 |
+
+At cap 512 the LRU cache thrashes: p2200 touches more than 512 distinct slots
+(prefill_expert_loads=15,859), so 20,926 packs happen anyway -> pack_ms is
+unchanged (~21 s). The fp16 in/out path (step 3) cut the per-call host cost:
+last chunk c_moe routed 9,142 ms with pack 5,319 -> calls-only 3,823 ms for
+22,448 calls = 0.17 ms/call, vs 0.27 ms/call before (step 3 saves ~2.2 s).
+The pack-once win only shows with a cap above the prompt's distinct-slot count
+(TF_VK_HMX_MOE_PACK_MAX=2048 = 3 GB rpcmem); that run was queued when the phone
+went offline (TCP 5555 refused, adbd not listening after the coffee-shop trip).
