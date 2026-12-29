@@ -3378,9 +3378,11 @@ pub fn envQsaTop() u32 {
 }
 
 pub fn envQsaIdx() bool {
+    // Accept only "1"/"true": the first version tested s[0] != 0 (a NUL byte), so the character
+    // '0' enabled the indexer like '1' and every "gate off vs on" A/B was on vs on (audit B1).
     const ep = std.c.getenv("TF_VK_QSA_IDX") orelse return false;
     const s = std.mem.span(ep);
-    return s.len > 0 and s[0] != 0;
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
 }
 
 pub fn envMtpDepth() u32 {
@@ -5061,7 +5063,7 @@ pub const VkQwen4Engine = struct {
         if (std.c.getenv("TF_VK_Q4_SN_MAX_N")) |sn_env| {
             eng.q4_sn_max_n = std.fmt.parseInt(u32, std.mem.span(sn_env), 10) catch 4096;
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} banks={d} cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} pf={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d} q4_sn_max_n={d}\n", .{ eng.mc.layers, eng.ec.slots, eng.ec.n_banks, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, pf_max, eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill), eng.q4_sn_max_n });
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} banks={d} cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} qsa_idx={d} mtp={d} q4={d} exp_bits={d} pf={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d} q4_sn_max_n={d}\n", .{ eng.mc.layers, eng.ec.slots, eng.ec.n_banks, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(eng.qsa_idx), @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, pf_max, eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill), eng.q4_sn_max_n });
         return eng;
     }
 
