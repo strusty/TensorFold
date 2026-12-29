@@ -3667,6 +3667,13 @@ pub const VkQwen4Engine = struct {
     b_qsa_sc_site: VkBuf = undefined,
     b_qsa_pool_site: VkBuf = undefined,
     b_qsa_iq_site: VkBuf = undefined,
+    b_qsa_ik_site: VkBuf = undefined,
+    b_qsa_iqk_site: VkBuf = undefined,
+    b_hmx_mixed_site: VkBuf = undefined,
+    qsa_site_layer: u32 = 0,
+    qsa_last_row: u32 = 0,
+    qsa_chunk_pos0: u32 = 0,
+    qsa_chunk_ntok: u32 = 0,
     b_qsa_sc: VkBuf = undefined,
     s_qsa_idx_prep: i32 = -1,
     s_qsa_idx_pool: i32 = -1,
@@ -4068,6 +4075,8 @@ pub const VkQwen4Engine = struct {
         var first_sc: ?VkBuf = null;
         var first_pool: ?VkBuf = null;
         var first_iq: ?VkBuf = null;
+        var first_ik: ?VkBuf = null;
+        var site_layer: u32 = 0;
         var nb: [200]u8 = undefined;
         for (0..mc.layers) |L| {
             const is_lin = mc.kinds[L] == .linear_attention;
@@ -4218,6 +4227,7 @@ pub const VkQwen4Engine = struct {
                     if (first_sc == null) first_sc = b_sc;
                     if (first_pool == null) first_pool = b_pool;
                     if (first_iq == null) first_iq = b_iq;
+                    if (first_ik == null) { first_ik = b_ik; site_layer = @intCast(L); }
                     ls.s_qsa_idx_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_PREP, &[_]i32{ b_qsa_iqk.id, iqn.id, b_iq.id, b_ik.id }, 4);
                     ls.s_qsa_idx_pool = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_POOL, &[_]i32{ b_ik.id, ikn.id, b_pool.id }, 3);
                     ls.s_qsa_idx_score = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SCORE, &[_]i32{ b_iq.id, b_pool.id, b_sc.id }, 3);
@@ -4888,6 +4898,8 @@ pub const VkQwen4Engine = struct {
             .pf_hist = pf_hist,
             .mtp = mtp_sets,
             .ck = ck,
+            .b_qsa_iqk_site = b_qsa_iqk,
+            .b_hmx_mixed_site = if (ck) |k| (if (k.hmx_on) k.b_hmx_mixed else b_qsa_iqk) else b_qsa_iqk,
             .b_h = b_h,
             .b_picks = b_picks,
             .b_ple_emb = b_ple_emb,
@@ -4898,6 +4910,8 @@ pub const VkQwen4Engine = struct {
             .b_qsa_sc_site = first_sc orelse b_qsa_ids,
             .b_qsa_pool_site = first_pool orelse b_qsa_ids,
             .b_qsa_iq_site = first_iq orelse b_qsa_iq,
+            .b_qsa_ik_site = first_ik orelse b_qsa_ids,
+            .qsa_site_layer = site_layer,
             .b_qsa_ids = b_qsa_ids,
             .b_qsa_sc = b_qsa_sc,
             .b_qsa_iq = b_qsa_iq,
@@ -6152,6 +6166,7 @@ pub const VkQwen4Engine = struct {
         eng.qsa_last_pos = pos;
         eng.qsa_last_complete = complete;
         eng.qsa_last_nids = nids;
+        eng.qsa_last_row = iqk_off / 640;
         if (std.c.getenv("TF_VK_QSA_IDX_DBG") != null) {
             std.debug.print("VK_QSA_MB pos={d} complete={d} nids={d} sparse=1\n", .{ pos, complete, nids });
         }
@@ -6197,6 +6212,45 @@ pub const VkQwen4Engine = struct {
                 _ = std.c.write(fd2, iq.ptr, iq.len);
                 const pool = std.mem.sliceAsBytes(eng.b_qsa_pool_site.asU16()[0 .. complete * 128]);
                 _ = std.c.write(fd2, pool.ptr, pool.len);
+            }
+        }
+        // TF_VK_QSA_DUMP_SITE: full indexer chain of the first site for the last token of the run:
+        // header(pos, complete, nids, top, layer, row, rows, D) + scores + ids + IQ(4x128) + IK(4x128)
+        // + POOL(complete x 128) + IQK(rows x 640) + mixed(rows x D).
+        if (std.c.getenv("TF_VK_QSA_DUMP_SITE")) |dp3| {
+            const fd3 = std.c.open(dp3, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd3 >= 0) {
+                defer _ = std.c.close(fd3);
+                const rows: u32 = if (eng.ck) |k| k.max_tok else 1;
+                const D: u32 = eng.D;
+                var hdr: [40]u8 = undefined;
+                std.mem.writeInt(u32, hdr[0..4], eng.qsa_last_pos, .little);
+                std.mem.writeInt(u32, hdr[4..8], complete, .little);
+                std.mem.writeInt(u32, hdr[8..12], nids, .little);
+                std.mem.writeInt(u32, hdr[12..16], eng.qsa_top, .little);
+                std.mem.writeInt(u32, hdr[16..20], eng.qsa_site_layer, .little);
+                std.mem.writeInt(u32, hdr[20..24], eng.qsa_last_row, .little);
+                std.mem.writeInt(u32, hdr[24..28], rows, .little);
+                std.mem.writeInt(u32, hdr[28..32], D, .little);
+                std.mem.writeInt(u32, hdr[32..36], eng.qsa_chunk_pos0, .little);
+                std.mem.writeInt(u32, hdr[36..40], eng.qsa_chunk_ntok, .little);
+                _ = std.c.write(fd3, &hdr, hdr.len);
+                const sc = eng.b_qsa_sc_site.asF32();
+                const scb = std.mem.sliceAsBytes(sc[0..complete]);
+                _ = std.c.write(fd3, scb.ptr, scb.len);
+                const ids = eng.b_qsa_ids_site.asU32();
+                const idb = std.mem.sliceAsBytes(ids[0..nids]);
+                _ = std.c.write(fd3, idb.ptr, idb.len);
+                const iqb = std.mem.sliceAsBytes(eng.b_qsa_iq_site.asU16()[0 .. 4 * 128]);
+                _ = std.c.write(fd3, iqb.ptr, iqb.len);
+                const ikb = std.mem.sliceAsBytes(eng.b_qsa_ik_site.asU16()[0 .. 4 * 128]);
+                _ = std.c.write(fd3, ikb.ptr, ikb.len);
+                const poolb = std.mem.sliceAsBytes(eng.b_qsa_pool_site.asU16()[0 .. complete * 128]);
+                _ = std.c.write(fd3, poolb.ptr, poolb.len);
+                const iqkb = std.mem.sliceAsBytes(eng.b_qsa_iqk_site.asU16()[0 .. @as(usize, rows) * 640]);
+                _ = std.c.write(fd3, iqkb.ptr, iqkb.len);
+                const mb = std.mem.sliceAsBytes(eng.b_hmx_mixed_site.asU16()[0 .. @as(usize, rows) * D]);
+                _ = std.c.write(fd3, mb.ptr, mb.len);
             }
         }
     }
@@ -6722,6 +6776,8 @@ pub const VkQwen4Engine = struct {
         if (eng.pos + toks.len >= eng.MAX_CTX) return error.ContextOverflow;
         const n_units = toks.len / ut;
         const pos0 = eng.pos;
+        eng.qsa_chunk_pos0 = pos0;
+        eng.qsa_chunk_ntok = @intCast(toks.len);
         const bank0 = eng.cur_bank;
         const D2: usize = @as(usize, eng.D) * 2;
         const W2: usize = @as(usize, eng.W) * 2;
