@@ -7522,6 +7522,16 @@ pub const VkQwen4Engine = struct {
                         }
                     }
                     ck.hmx_moe_secs += nowNs() - t_hmx0;
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                    const n_tok_c: u32 = @intCast(n_units * 2);
+                    const pc_sg_mb: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok_c };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
+                    const pc_sd_mb: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok_c };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down_mb, &pc_sd_mb, @sizeOf(PcQ4SnMb), (eng.D + 15) / 16, (n_tok_c + 3) / 4, 1);
+                    const pc_cb_mb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_COMBINE_M2, ck.s_combine_mb, &pc_cb_mb, @sizeOf(PcCombM2), eng.D / 128, n_tok_c, 1);
+                    const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
                     if (do_prof) t_c_routed_ns += nowNs() - tpc0;
                 } else if (ck.moe_mb_on) {
                     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
