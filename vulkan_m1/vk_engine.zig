@@ -3228,6 +3228,8 @@ const PcMoeDownMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32,
 const PcMoeDownMbSplit = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32, tile_off: u32 };
 const PcQsaPrepMb = extern struct { nq: u32, nkv: u32, hd: u32, rd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, eps: f32, log2base: f32, tok_off: u32 = 0 };
 const PcQsaAttnMb = extern struct { nq: u32, nkv: u32, hd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, scale: f32, tok_off: u32 = 0, sparse: u32 = 0, nids: u32 = 0 };
+// Dense qsa_attn_mb.spv (5 bindings) has a 32-byte push-constant range: the first 8 fields only.
+const QSA_ATTN_MB_DENSE_PC: u32 = 32;
 const PcQ4SnMb = extern struct { n: u32, k: u32, out_off: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcBf16Mb = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcUpMixMb = extern struct { hidden: u32, streams: u32, k: u32, n_tok: u32, tok_off: u32 = 0 };
@@ -6260,7 +6262,7 @@ pub const VkQwen4Engine = struct {
                 const t: u32 = @intCast(ti);
                 const qsp = eng.qsaIdxToken(ls, eng.pos + t, t * 640);
                 const pc_qa: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = eng.pos + t, .n_tok = 1, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = t, .sparse = qsp.sparse, .nids = qsp.nids };
-                c.tf_vk_l0_dispatch(vk, if (qsp.sparse != 0) c.VK_PIPE_QSA_ATTN_MB_S else c.VK_PIPE_QSA_ATTN_MB, if (qsp.sparse != 0) ls.s_qsa_attn_d4_s else ls.s_qsa_attn_d4, &pc_qa, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
+                c.tf_vk_l0_dispatch(vk, if (qsp.sparse != 0) c.VK_PIPE_QSA_ATTN_MB_S else c.VK_PIPE_QSA_ATTN_MB, if (qsp.sparse != 0) ls.s_qsa_attn_d4_s else ls.s_qsa_attn_d4, &pc_qa, if (qsp.sparse != 0) @sizeOf(PcQsaAttnMb) else QSA_ATTN_MB_DENSE_PC, eng.NQ, 1, 1);
             }
             const pc_wo: PcQ4SnMb = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
             eng.dispatchGemvMb(ls.s_wout_d4, &pc_wo, eng.D, y_grp, true);
@@ -7208,7 +7210,7 @@ pub const VkQwen4Engine = struct {
                                     const t: u32 = @intCast(ti);
                                     const qsp = eng.qsaIdxToken(ls, pos0 + r0 + t, (r0 + t) * 640);
                                     const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0 + t, .n_tok = 1, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 + t, .sparse = qsp.sparse, .nids = qsp.nids };
-                                    c.tf_vk_l0_dispatch(vk, if (qsp.sparse != 0) c.VK_PIPE_QSA_ATTN_MB_S else c.VK_PIPE_QSA_ATTN_MB, if (qsp.sparse != 0) ls.s_qsa_attn_mb_s else ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
+                                    c.tf_vk_l0_dispatch(vk, if (qsp.sparse != 0) c.VK_PIPE_QSA_ATTN_MB_S else c.VK_PIPE_QSA_ATTN_MB, if (qsp.sparse != 0) ls.s_qsa_attn_mb_s else ls.s_qsa_attn_mb, &pc_qa_mb, if (qsp.sparse != 0) @sizeOf(PcQsaAttnMb) else QSA_ATTN_MB_DENSE_PC, eng.NQ, 1, 1);
                                 }
                             } else {
                                 const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 };
@@ -7292,7 +7294,7 @@ pub const VkQwen4Engine = struct {
                             const t: u32 = @intCast(ti);
                             const qsp = eng.qsaIdxToken(ls, pos0 + t, t * 640);
                             const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + t, .n_tok = 1, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = t, .sparse = qsp.sparse, .nids = qsp.nids };
-                            c.tf_vk_l0_dispatch(vk, if (qsp.sparse != 0) c.VK_PIPE_QSA_ATTN_MB_S else c.VK_PIPE_QSA_ATTN_MB, if (qsp.sparse != 0) ls.s_qsa_attn_mb_s else ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
+                            c.tf_vk_l0_dispatch(vk, if (qsp.sparse != 0) c.VK_PIPE_QSA_ATTN_MB_S else c.VK_PIPE_QSA_ATTN_MB, if (qsp.sparse != 0) ls.s_qsa_attn_mb_s else ls.s_qsa_attn_mb, &pc_qa_mb, if (qsp.sparse != 0) @sizeOf(PcQsaAttnMb) else QSA_ATTN_MB_DENSE_PC, eng.NQ, 1, 1);
                         }
                     } else {
                         const pc_qa_mb: PcQsaAttnMb = .{
