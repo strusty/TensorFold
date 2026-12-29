@@ -70,7 +70,8 @@ enum {
     VK_PIPE_MOE_DOWN_MB_P1 = 64,
     VK_PIPE_MOE_DOWN_MB_P24 = 65,
     VK_PIPE_GDN_FUSED = 66,
-    VK_PIPE_COUNT = 67
+    VK_PIPE_HC_NORM_INJ = 67,
+    VK_PIPE_COUNT = 68
 };
 
 typedef struct TfVkSpv {

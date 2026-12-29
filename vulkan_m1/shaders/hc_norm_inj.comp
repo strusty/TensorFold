@@ -1,0 +1,125 @@
+#version 450
+#include "common.glsl"
+
+// Fused HC RMSNorm (+ optional in-place writeback) + HC inject bf16 GEMV (M=1).
+// Replaces hc_wb_norm.comp (1 WG, 256 thr, 16 barriers) followed by bf16_gemv.comp (S WGs, 32 thr, act_mode=2).
+// Dispatch: (1, 1, 1) with 256 threads (8 warps), shared xsh holds the stream matrix (16 KB).
+//
+// Norm: all 256 threads as in hc_wb_norm.comp; partial sums go to ss[s][blk][warp] with NO barrier in
+// the loops, then one barrier + thread 0 reduces each stream in the original tree (warp sums w=0..7
+// added in order, block sums blk=0..7 added in order), one barrier, then the write pass.
+// Inject: verbatim bf16_gemv.comp act_mode=2 loop (same k0/k1 pair, same xor_reduce32, same act),
+// one warp per output column, 4x unrolled so loads overlap; accumulation order g=0..G-1 unchanged.
+// -> bit-identical b_normed (OUT) and b_inj (INJ).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer HBuf { uint16_t H[]; };
+layout(set = 0, binding = 1) readonly buffer BrBuf { uint16_t BR[]; };
+layout(set = 0, binding = 2) buffer InjBuf { uint16_t INJ[]; };
+layout(set = 0, binding = 3) readonly buffer NwBuf { float NW[]; };
+layout(set = 0, binding = 4) buffer OutBuf { uint16_t OUT[]; };
+layout(set = 0, binding = 5) readonly buffer AiBuf { uint16_t AI[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;     // 2048
+    uint streams;    // 4
+    uint do_wb;      // 0 or 1
+    uint round_hf;   // 1 = hf (hv + bf(round(bv * iv))), 0 = native fma
+    float eps;
+} pc;
+
+shared uint16_t xsh[8192];
+shared float ss[8][8][8]; // [stream][blk][warp]
+shared float sh_inv[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;             // 0..7
+    uint D = pc.hidden;
+    uint S = pc.streams;
+    uint nt = D >> 8u;                 // 8 blocks of 256
+
+    for (uint s = 0u; s < S; ++s) {
+        float iv = pc.do_wb != 0u ? bf(INJ[s]) : 0.0;
+        for (uint blk = 0u; blk < nt; ++blk) {
+            uint j = (blk << 8u) + tid;
+            uint idx = s * D + j;
+            uint16_t hbits = H[idx];
+            if (pc.do_wb != 0u) {
+                float hv = bf(hbits);
+                float bv = bf(BR[j]);
+                float res = pc.round_hf != 0u ? (hv + cut(bv * iv)) : fma(bv, iv, hv);
+                hbits = to_bf16(res);
+                H[idx] = hbits;
+            }
+            xsh[idx] = hbits;
+            float v = bf(hbits);
+            float p = xor_reduce32(v * v);
+            if (lane == 0u) ss[s][blk][warp] = p;
+        }
+    }
+    barrier();
+    if (tid == 0u) {
+        for (uint s = 0u; s < S; ++s) {
+            float total = 0.0;
+            for (uint blk = 0u; blk < nt; ++blk) {
+                float bs = 0.0;
+                for (uint w = 0u; w < 8u; ++w) bs += ss[s][blk][w];
+                total += bs;
+            }
+            sh_inv[s] = 1.0 / sqrt(total / float(D) + pc.eps);
+        }
+    }
+    barrier();
+    for (uint s = 0u; s < S; ++s) {
+        float inv = sh_inv[s];
+        for (uint blk = 0u; blk < nt; ++blk) {
+            uint j = (blk << 8u) + tid;
+            uint idx = s * D + j;
+            uint16_t ov = to_bf16((bf(xsh[idx]) * inv) * NW[idx]);
+            OUT[idx] = ov;
+            xsh[idx] = ov;
+        }
+    }
+    barrier();
+
+    // HC inject bf16 GEMV (verbatim bf16_gemv.comp act_mode=2), one warp per output column.
+    uint col = warp;
+    if (col < S) {
+        uint K = D * S;
+        uint G = K >> 6u;
+        uint g = 0u;
+        float total = 0.0;
+        for (; g + 4u <= G; g += 4u) {
+            uint a = g << 6u;
+            uint k0 = a + lane, k1 = k0 + 32u;
+            float p0 = fma(bf(xsh[k1]), bf(AI[col * K + k1]), fma(bf(xsh[k0]), bf(AI[col * K + k0]), 0.0));
+            uint b = (g + 1u) << 6u;
+            uint k2 = b + lane, k3 = k2 + 32u;
+            float p1 = fma(bf(xsh[k3]), bf(AI[col * K + k3]), fma(bf(xsh[k2]), bf(AI[col * K + k2]), 0.0));
+            uint c2 = (g + 2u) << 6u;
+            uint k4 = c2 + lane, k5 = k4 + 32u;
+            float p2 = fma(bf(xsh[k5]), bf(AI[col * K + k5]), fma(bf(xsh[k4]), bf(AI[col * K + k4]), 0.0));
+            uint d = (g + 3u) << 6u;
+            uint k6 = d + lane, k7 = k6 + 32u;
+            float p3 = fma(bf(xsh[k7]), bf(AI[col * K + k7]), fma(bf(xsh[k6]), bf(AI[col * K + k6]), 0.0));
+            total += xor_reduce32(p0);
+            total += xor_reduce32(p1);
+            total += xor_reduce32(p2);
+            total += xor_reduce32(p3);
+        }
+        for (; g < G; ++g) {
+            uint k0 = (g << 6u) + lane;
+            uint k1 = k0 + 32u;
+            float p = fma(bf(xsh[k1]), bf(AI[col * K + k1]), fma(bf(xsh[k0]), bf(AI[col * K + k0]), 0.0));
+            total += xor_reduce32(p);
+        }
+        if (lane == 0u) {
+            uint16_t r = to_bf16(total);
+            float dd = cut(bf(r) / float(S));
+            r = to_bf16(2.0 * cut(tf_sigmoid(dd)));
+            INJ[col] = r;
+        }
+    }
+}
