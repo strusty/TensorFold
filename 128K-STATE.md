@@ -189,3 +189,23 @@ Verified on the PHONE (S26 Ultra, 192.168.1.221, build /vol1/tensorfold/freya-bu
 Remaining: snapshots/prefix reuse of IK/pools; phone sparse-vs-dense numeric check at TOP=512 (logits identical,
 by design 512/534); EngineSetup.java MAX_CTX raise (app repo); app Fast-mode NPU path already sets HMX_PREFILL=1
 and PREFILL_MB=1 so it picks this up.
+
+## Progress 12-29 (seventh pass: AUDIT B1 fix + real A/B/A numbers; sparse is SLOWER at 2,138 tok)
+
+Audit 2026-12-29 (AUDIT-FREYA-2026-12-29.md) B1 was real: envQsaIdx() tested `s[0] != 0` (a NUL byte), so
+TF_VK_QSA_IDX=0 enabled the indexer like =1 — every earlier "gate off vs on" pair was on vs on.
+Fixed in 1772eee12: accept only "1"/"true"; VK_ENGINE_READY now prints qsa_idx=0/1.
+
+Host (lavapipe, p550, TOP=64, MTP=0, MAX_TOKENS=8):
+  qsa_idx=0 (unset and =0): logits_sha 7b2e6b3fbe08134f
+  qsa_idx=1:                logits_sha 250476db4bf90b81   (they differ now — before both were "on")
+
+Phone (tf128k build 1772eee12, run128k.sh env: CTX 4096, hmx=1 chunk=1024, MTP=1, 128 tok):
+  p550 TOP=64:  IDX unset -> b3ec9142a1fd7eb6 (qsa_idx=0, prefill 11,232 ms 49.06 t/s, 7.25 tok/s)
+                IDX=1     -> c343158b966dd8aa (qsa_idx=1, prefill 11,981 ms 45.99 t/s, 7.66 tok/s)
+  p2200 (2138 tok), TOP=512 default:
+                IDX unset -> d83448ff45dc6b09  prefill 19,830 ms (107.82 t/s)  decode 10.90 tok/s
+                IDX=1     -> ebcca44edefe8597  prefill 44,870 ms ( 47.65 t/s)  decode 11.10 tok/s
+  => at 2,138 tokens the sparse path is 2.26x SLOWER (indexer chain: 640-row proj/token + prep/pool/
+     score/select per token costs more than the 22 dropped blocks save). Sparse only pays much deeper.
+  Thermal 0/level 90 at start (328 K).
