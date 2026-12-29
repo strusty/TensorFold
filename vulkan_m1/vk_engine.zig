@@ -3672,6 +3672,7 @@ pub const VkQwen4Engine = struct {
     b_hmx_mixed_site: VkBuf = undefined,
     s_site_iqk: i32 = -1,
     s_site_mixed: i32 = -1,
+    s_site_mixed_hmx: i32 = -1,
     qsa_site_layer: u32 = 0,
     qsa_last_row: u32 = 0,
     qsa_snap_pos: u32 = 0,
@@ -4909,6 +4910,7 @@ pub const VkQwen4Engine = struct {
             .b_hmx_mixed_site = b_site_mixed,
             .s_site_iqk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_COPY_U32, &[_]i32{ b_qsa_iqk.id, b_site_iqk.id }, 2),
             .s_site_mixed = c.tf_vk_l0_make_set(vk, c.VK_PIPE_COPY_U32, &[_]i32{ b_mixed.id, b_site_mixed.id }, 2),
+            .s_site_mixed_hmx = if (ck) |k| (if (k.hmx_on) c.tf_vk_l0_make_set(vk, c.VK_PIPE_COPY_U32, &[_]i32{ k.b_hmx_mixed.id, b_site_mixed.id }, 2) else -1) else -1,
             .b_h = b_h,
             .b_picks = b_picks,
             .b_ple_emb = b_ple_emb,
@@ -6177,7 +6179,12 @@ pub const VkQwen4Engine = struct {
             // are the raw keys of the last completed block, the last token's index queries and its IQK row.
             const row_dst: usize = @as(usize, pos & 7);
             eng.copyBytes(eng.s_site_iqk, iqk_off * 2, row_dst * 640 * 2, 640 * 2);
-            eng.copyBytes(eng.s_site_mixed, (iqk_off / 640) * eng.D * 2, row_dst * eng.D * 2, eng.D * 2);
+            if (eng.s_site_mixed_hmx >= 0) {
+                // HMX chunk: the 640-row projection input is b_hmx_mixed row (pos - chunk_pos0)
+                eng.copyBytes(eng.s_site_mixed_hmx, (pos - eng.qsa_chunk_pos0) * eng.D * 2, row_dst * eng.D * 2, eng.D * 2);
+            } else {
+                eng.copyBytes(eng.s_site_mixed, (iqk_off / 640) * eng.D * 2, row_dst * eng.D * 2, eng.D * 2);
+            }
             c.tf_vk_l0_barrier(vk);
             eng.qsa_snap_pos = pos;
             eng.qsa_last_row = 0;
