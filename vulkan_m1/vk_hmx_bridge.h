@@ -187,6 +187,25 @@ int tf_hmx_moe_layer_m(
     float *prof_out
 );
 
+/* ---- per-expert (single expert) variants for the prefill chunk path ---- */
+size_t tf_hmx_moe_expert_q2s_bytes(uint32_t K, uint32_t mi);
+void *tf_hmx_alloc_moe_expert_blob(uint32_t K, uint32_t mi);
+int tf_hmx_pack_moe_expert_q2s_into(void *dst, const uint8_t *w_q2, const uint8_t *s_fp8,
+                                    uint32_t K, uint32_t mi);
+int tf_hmx_moe_expert_m(
+    const uint16_t *A_bf16,
+    const void *B_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint16_t *OUT_bf16,
+    uint32_t K,
+    uint32_t mi,
+    uint32_t M,
+    uint32_t mode,
+    int do_prof,
+    float *prof_out
+);
+
 #ifdef __cplusplus
 }
 #endif

@@ -954,6 +954,16 @@ static inline HVX_Vector moe_silu32(HVX_Vector g) {
  * Two 64-value chunks are interleaved so the silu dependency chain (poly +
  * 2 Newton reciprocal steps) of one chunk overlaps the other's: the
  * batched MoE layer spends ~0.67 ms here at M=128 with a single chain. */
+/* fp16 conversion with saturation to +-65504: bf16 activations in the GPU path
+ * can exceed the fp16 range, and inf/nan would poison every later layer. */
+static inline HVX_Vector moe_cvt2_sat_h(HVX_Vector lo, HVX_Vector hi) {
+    const HVX_Vector vmax = Q6_V_vsplat_R(0x477fe000u);  /* 65504.0f */
+    const HVX_Vector vmin = Q6_V_vsplat_R(0xc77fe000u);  /* -65504.0f */
+    lo = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(lo, vmin), vmax);
+    hi = Q6_Vsf_vmin_VsfVsf(Q6_Vsf_vmax_VsfVsf(hi, vmin), vmax);
+    return Q6_Vhf_vcvt_VsfVsf(lo, hi);
+}
+
 static inline void moe_silu_mul_vtcm(__fp16 *dst, const __fp16 *g, const __fp16 *u, uint32_t n) {
     uint32_t i = 0;
     for (; i + 128u <= n; i += 128u) {
@@ -965,9 +975,9 @@ static inline void moe_silu_mul_vtcm(__fp16 *dst, const __fp16 *g, const __fp16 
         HVX_Vector hi0 = moe_silu32(Q6_V_hi_W(gp0));
         HVX_Vector lo1 = moe_silu32(Q6_V_lo_W(gp1));
         HVX_Vector hi1 = moe_silu32(Q6_V_hi_W(gp1));
-        *(HVX_Vector *)(dst + i) = Q6_Vhf_vcvt_VsfVsf(
+        *(HVX_Vector *)(dst + i) = moe_cvt2_sat_h(
             Q6_Vsf_vmpy_VsfVsf(lo0, Q6_V_lo_W(up0)), Q6_Vsf_vmpy_VsfVsf(hi0, Q6_V_hi_W(up0)));
-        *(HVX_Vector *)(dst + i + 64u) = Q6_Vhf_vcvt_VsfVsf(
+        *(HVX_Vector *)(dst + i + 64u) = moe_cvt2_sat_h(
             Q6_Vsf_vmpy_VsfVsf(lo1, Q6_V_lo_W(up1)), Q6_Vsf_vmpy_VsfVsf(hi1, Q6_V_hi_W(up1)));
     }
     for (; i < n; i += 64u) {
@@ -975,7 +985,7 @@ static inline void moe_silu_mul_vtcm(__fp16 *dst, const __fp16 *g, const __fp16 
         HVX_VectorPair up = Q6_Wsf_vcvt_Vhf(*(const HVX_Vector *)(u + i));
         HVX_Vector lo = Q6_Vsf_vmpy_VsfVsf(moe_silu32(Q6_V_lo_W(gp)), Q6_V_lo_W(up));
         HVX_Vector hi = Q6_Vsf_vmpy_VsfVsf(moe_silu32(Q6_V_hi_W(gp)), Q6_V_hi_W(up));
-        *(HVX_Vector *)(dst + i) = Q6_Vhf_vcvt_VsfVsf(lo, hi);
+        *(HVX_Vector *)(dst + i) = moe_cvt2_sat_h(lo, hi);
     }
 }
 
@@ -1309,7 +1319,7 @@ static inline void moe_scale_rows_vtcm(__fp16 *buf, const float *wrow, uint32_t 
             HVX_VectorPair hp = Q6_Wsf_vcvt_Vhf(*(const HVX_Vector *)(p + i));
             HVX_Vector lo = Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(hp), vs);
             HVX_Vector hi = Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(hp), vs);
-            *(HVX_Vector *)(p + i) = Q6_Vhf_vcvt_VsfVsf(lo, hi);
+            *(HVX_Vector *)(p + i) = moe_cvt2_sat_h(lo, hi);
         }
     }
 }
@@ -1389,14 +1399,15 @@ static void moe_gemm_mb(
     }
 }
 
-int hmx_prefill_moe_layer_m(
+static int moe_layer_m_core(
     const unsigned short *A_fp16, int A_fp16Len,
     const unsigned char *B_q2s, int B_q2sLen,
     const float *gs, int gsLen,
     const float *weights, int weightsLen,
     int K, int mi, int M, int mode, int do_prof,
     float *PROF, int PROFLen,
-    unsigned short *OUT_fp16, int OUT_fp16Len
+    unsigned short *OUT_fp16, int OUT_fp16Len,
+    int n_exp, int wstride
 ) {
     int deq_ver = 1;
     if (g_ctx_id == 0 || !g_vtcm) {
@@ -1417,8 +1428,8 @@ int hmx_prefill_moe_layer_m(
     size_t gate_bytes = (size_t)n_ntiles_g * n_ktiles * tile_bytes;
     size_t down_bytes = (size_t)n_ntiles_d * n_ktiles_d * tile_bytes;
     size_t exp_bytes  = 2u * gate_bytes + down_bytes;
-    if (A_fp16Len < M * K || (size_t)B_q2sLen < 8u * exp_bytes ||
-        gsLen < 24 || weightsLen < M * 8 || OUT_fp16Len < M * K) return AEE_EBADPARM;
+    if (A_fp16Len < M * K || (size_t)B_q2sLen < (size_t)n_exp * exp_bytes ||
+        gsLen < 3 * n_exp || weightsLen < M * wstride || OUT_fp16Len < M * K) return AEE_EBADPARM;
 
     /* Pick the largest chunk (<= 128 rows, whole 32-row HMX tiles) whose VTCM
      * layout fits. M < 32 still needs one 32-row tile (rows >= M are padded). */
@@ -1509,14 +1520,14 @@ int hmx_prefill_moe_layer_m(
         }
         if (do_prof) t_pack += (float)(moe_tick() - t0) * tick_ms;
 
-        for (int e = 0; e < 8; e++) {
+        for (int e = 0; e < n_exp; e++) {
             const uint8_t *bg = b_base + (size_t)e * exp_bytes;
             const uint8_t *bu = bg + gate_bytes;
             const uint8_t *bd = bu + gate_bytes;
             float gs_g = gs[3 * e + 0];
             float gs_u = gs[3 * e + 1];
             float gs_d = gs[3 * e + 2];
-            const float *wt_e = weights + (size_t)c0 * 8u + e; /* stride 8 over rows */
+            const float *wt_e = weights + (size_t)c0 * (size_t)wstride + e; /* stride wstride over rows */
 
             uint64_t ta = do_prof ? moe_tick() : 0;
             moe_gemm_mb(vtcm_x_tiles, nmt, bg, n_ntiles_g, n_ktiles,
@@ -1537,7 +1548,7 @@ int hmx_prefill_moe_layer_m(
              * weight into the activation: rows*mi elements instead of the
              * rows*K fp32 weighted-sum that would otherwise multiply per
              * output column. The down epilogue then only converts and adds. */
-            moe_scale_rows_vtcm(g_out, wt_e, 8u, gs_d, rows, (uint32_t)mi);
+            moe_scale_rows_vtcm(g_out, wt_e, (uint32_t)wstride, gs_d, rows, (uint32_t)mi);
             uint64_t td = do_prof ? moe_tick() : 0;
             if (do_prof) t_silu += (float)(td - tc) * tick_ms;
 
@@ -1562,7 +1573,7 @@ int hmx_prefill_moe_layer_m(
             for (uint32_t i = 0; i < total; i += 64u) {
                 HVX_Vector a0 = *(const HVX_Vector *)(out_f + i);
                 HVX_Vector a1 = *(const HVX_Vector *)(out_f + i + 32);
-                *(HVX_Vector *)hb = Q6_Vhf_vcvt_VsfVsf(a0, a1);
+                *(HVX_Vector *)hb = moe_cvt2_sat_h(a0, a1);
                 hvx_store_bytes(out_h + (size_t)c0 * K + i, hb, 128);
             }
         }
@@ -1587,6 +1598,36 @@ int hmx_prefill_moe_layer_m(
     }
     (void)total_vtcm;
     return rc;
+}
+
+int hmx_prefill_moe_layer_m(
+    const unsigned short *A_fp16, int A_fp16Len,
+    const unsigned char *B_q2s, int B_q2sLen,
+    const float *gs, int gsLen,
+    const float *weights, int weightsLen,
+    int K, int mi, int M, int mode, int do_prof,
+    float *PROF, int PROFLen,
+    unsigned short *OUT_fp16, int OUT_fp16Len
+) {
+    return moe_layer_m_core(A_fp16, A_fp16Len, B_q2s, B_q2sLen, gs, gsLen,
+                            weights, weightsLen, K, mi, M, mode, do_prof,
+                            PROF, PROFLen, OUT_fp16, OUT_fp16Len, 8, 8);
+}
+
+/* Single expert, M rows, one router weight per row folded in:
+ * OUT[m] = weights[m] * MoE_e(A[m]); gs = 3 floats (gate, up, down). */
+int hmx_prefill_moe_expert_m(
+    const unsigned short *A_fp16, int A_fp16Len,
+    const unsigned char *B_q2s, int B_q2sLen,
+    const float *gs, int gsLen,
+    const float *weights, int weightsLen,
+    int K, int mi, int M, int mode, int do_prof,
+    float *PROF, int PROFLen,
+    unsigned short *OUT_fp16, int OUT_fp16Len
+) {
+    return moe_layer_m_core(A_fp16, A_fp16Len, B_q2s, B_q2sLen, gs, gsLen,
+                            weights, weightsLen, K, mi, M, mode, do_prof,
+                            PROF, PROFLen, OUT_fp16, OUT_fp16Len, 1, 1);
 }
 
 /* ------------------------------------------------------------------ */

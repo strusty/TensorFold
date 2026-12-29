@@ -499,11 +499,31 @@ void *tf_hmx_pack_q2_from_vk(const uint8_t *w_q2, uint32_t n_out, uint32_t k_in)
     return dst_base;
 }
 
+static uint8_t g_ev_tab[256], g_od_tab[256];
+static int g_ev_ready = 0;
+static void init_ev_tab(void) {
+    for (uint32_t b = 0; b < 256u; b++) {
+        uint8_t ev = 0, od = 0;
+        for (uint32_t i = 0; i < 4u; i++) {
+            uint32_t c = (b >> (2u * i)) & 3u;
+            if (i & 1u) od |= (uint8_t)(c << (2u * (i >> 1)));
+            else        ev |= (uint8_t)(c << (2u * (i >> 1)));
+        }
+        g_ev_tab[b] = ev; g_od_tab[b] = od;
+    }
+    g_ev_ready = 1;
+}
+
+/* Pack one matrix (n_out x k_in) from vk_engine's [row, k/16] uint32 q2 words and
+ * [row, k/16] fp8 scales into 16384-B HMX tiles. Each 128-byte (h,g) row of the
+ * weight and scale half is assembled on the stack and stored in one go (ION
+ * memory is uncached, so per-halfword stores are ~8x slower). */
 static void pack_q2s_into(uint8_t *dst_base, const uint8_t *w_q2, const uint8_t *s_fp8, uint32_t n_out, uint32_t k_in) {
     uint32_t n_ntiles = n_out / 64u;
     uint32_t n_ktiles = k_in / 512u;
-    size_t row_bytes = (size_t)k_in / 4u;       /* k_in/16 uint32 words per row */
-    size_t s_row_bytes = (size_t)k_in / 16u;    /* one fp8 scale per 16 weights */
+    size_t row_bytes = (size_t)k_in / 4u;
+    size_t s_row_bytes = (size_t)k_in / 16u;
+    if (!g_ev_ready) init_ev_tab();
     uint8_t *out = dst_base;
 
     for (uint32_t ni = 0; ni < n_ntiles; ni++) {
@@ -513,26 +533,23 @@ static void pack_q2s_into(uint8_t *dst_base, const uint8_t *w_q2, const uint8_t 
             uint16_t *st = (uint16_t *)(out + 8192u);
             for (uint32_t h = 0; h < 2u; h++) {
                 for (uint32_t g = 0; g < 32u; g++) {
-                    size_t wbase = (size_t)h * 2048u + (size_t)g * 64u; /* halfword idx */
+                    size_t wbase = (size_t)h * 2048u + (size_t)g * 64u;
+                    uint16_t wl[64], sl[64];
                     for (uint32_t n = 0; n < 32u; n++) {
                         uint32_t row = n0 + h * 32u + n;
-                        const uint8_t *wrow = w_q2 + (size_t)row * row_bytes
-                                            + (size_t)kti * 128u; /* 512 codes = 128 B */
+                        const uint8_t *wrow = w_q2 + (size_t)row * row_bytes + (size_t)kti * 128u + 4u * g;
+                        uint8_t b0 = wrow[0], b1 = wrow[1], b2 = wrow[2], b3 = wrow[3];
+                        uint16_t ev = (uint16_t)g_ev_tab[b0] | ((uint16_t)g_ev_tab[b1] << 4)
+                                    | ((uint16_t)g_ev_tab[b2] << 8) | ((uint16_t)g_ev_tab[b3] << 12);
+                        uint16_t od = (uint16_t)g_od_tab[b0] | ((uint16_t)g_od_tab[b1] << 4)
+                                    | ((uint16_t)g_od_tab[b2] << 8) | ((uint16_t)g_od_tab[b3] << 12);
                         uint16_t s = tf_fp8_e4m3_to_fp16(
                             s_fp8[(size_t)row * s_row_bytes + (size_t)kti * 32u + g]);
-                        for (uint32_t kk = 0; kk < 2u; kk++) {
-                            uint16_t hw = 0;
-                            for (uint32_t kp = 0; kp < 8u; kp++) {
-                                uint32_t k = 16u * g + 2u * kp + kk; /* 0..511 in tile */
-                                uint32_t byte = k >> 2;               /* 4 codes per byte */
-                                uint32_t sh = (k & 3u) * 2u;
-                                uint32_t code = (wrow[byte] >> sh) & 3u;
-                                hw |= (uint16_t)(code << (2u * kp));
-                            }
-                            wt[wbase + 2u * n + kk] = hw;
-                            st[wbase + 2u * n + kk] = s;
-                        }
+                        wl[2u * n] = ev; wl[2u * n + 1u] = od;
+                        sl[2u * n] = s; sl[2u * n + 1u] = s;
                     }
+                    memcpy(wt + wbase, wl, 128);
+                    memcpy(st + wbase, sl, 128);
                 }
             }
             out += 16384u;
@@ -1085,6 +1102,121 @@ int tf_hmx_moe_layer_m(
     }
 
     if (prof_out) for (int i = 0; i < 8; i++) prof_out[i] = g_prof_buf[i];
+    for (uint32_t r = 0; r < M; r++)
+        convert_fp16_to_bf16_row(OUT_bf16 + (size_t)r * K, g_c_buf + (size_t)r * K, K);
+    return 0;
+}
+
+/* ---- per-expert (single expert) variants for the prefill chunk path ---- */
+size_t tf_hmx_moe_expert_q2s_bytes(uint32_t K, uint32_t mi) {
+    if ((K & 63u) != 0 || (K % 512u) != 0 || (mi & 63u) != 0 || mi == 0) return 0;
+    size_t g = tf_hmx_q2s_bytes(mi, K);
+    size_t d = tf_hmx_q2s_bytes(K, mi);
+    if (g == 0 || d == 0) return 0;
+    return 2u * g + d;
+}
+
+/* rpcmem blob for ONE expert (gate, up, down). Free with tf_hmx_free_weight. */
+void *tf_hmx_alloc_moe_expert_blob(uint32_t K, uint32_t mi) {
+    if (!g_ready || !p_rpcmem_alloc) return NULL;
+    size_t total = tf_hmx_moe_expert_q2s_bytes(K, mi);
+    if (total == 0) return NULL;
+    return p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)total);
+}
+
+int tf_hmx_pack_moe_expert_q2s_into(void *dst, const uint8_t *w_q2, const uint8_t *s_fp8,
+                                    uint32_t K, uint32_t mi) {
+    if (!dst || !w_q2 || !s_fp8) return -1;
+    size_t g_pack = tf_hmx_q2s_bytes(mi, K);
+    size_t d_pack = tf_hmx_q2s_bytes(K, mi);
+    if (g_pack == 0 || d_pack == 0) return -2;
+    size_t w_gate = (size_t)mi * (K / 16u) * 4u;
+    size_t s_gate = (size_t)mi * (K / 16u);
+    uint8_t *out = (uint8_t *)dst;
+    const uint8_t *wp = w_q2;
+    const uint8_t *sp = s_fp8;
+    pack_q2s_into(out, wp, sp, mi, K);            /* gate */
+    wp += w_gate; sp += s_gate; out += g_pack;
+    pack_q2s_into(out, wp, sp, mi, K);            /* up */
+    wp += w_gate; sp += s_gate; out += g_pack;
+    pack_q2s_into(out, wp, sp, K, mi);            /* down */
+    return 0;
+}
+
+/* M rows of ONE expert (method 9): OUT[m] = weights[m] * MoE_e(A[m]).
+ * A_bf16 M x K, OUT_bf16 M x K, weights M floats, gs 3 floats. */
+int tf_hmx_moe_expert_m(
+    const uint16_t *A_bf16,
+    const void *B_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint16_t *OUT_bf16,
+    uint32_t K,
+    uint32_t mi,
+    uint32_t M,
+    uint32_t mode,
+    int do_prof,
+    float *prof_out
+) {
+    if (!B_rpcmem || !gs || !weights || !OUT_bf16 || M == 0) return -1;
+    if (!g_ready) {
+        if (tf_hmx_reconnect() != 0) return -1;
+    }
+    if ((K % 512u) != 0 || (mi & 63u) != 0 || mi == 0 || M > 128u) return -2;
+    size_t b_bytes = tf_hmx_moe_expert_q2s_bytes(K, mi);
+    if (b_bytes == 0 || M * K > g_a_cap || M * K > g_c_cap) return -3;
+
+    for (uint32_t r = 0; r < M; r++)
+        convert_bf16_to_fp16_row(g_a_buf + (size_t)r * K, A_bf16 + (size_t)r * K, K);
+
+    static float g_prof_buf9[8] __attribute__((aligned(128)));
+    for (int i = 0; i < 8; i++) g_prof_buf9[i] = 0.0f;
+
+    uint32_t primIn[12];
+    memset(primIn, 0, sizeof(primIn));
+    primIn[0] = M * K;
+    primIn[1] = (uint32_t)b_bytes;
+    primIn[2] = 3u;
+    primIn[3] = M;
+    primIn[4] = K;
+    primIn[5] = mi;
+    primIn[6] = M;
+    primIn[7] = mode;
+    primIn[8] = do_prof ? 1u : 0u;
+    primIn[9] = 8u;
+    primIn[10] = M * K;
+
+    remote_arg pra[8];
+    memset(pra, 0, sizeof(pra));
+    pra[0].buf.pv = primIn;
+    pra[0].buf.nLen = sizeof(primIn);
+    pra[1].buf.pv = g_a_buf;
+    pra[1].buf.nLen = M * K * 2u;
+    pra[2].buf.pv = (void *)B_rpcmem;
+    pra[2].buf.nLen = b_bytes;
+    pra[3].buf.pv = (void *)gs;
+    pra[3].buf.nLen = 3u * 4u;
+    pra[4].buf.pv = (void *)weights;
+    pra[4].buf.nLen = M * 4u;
+    pra[5].buf.pv = g_prof_buf9;
+    pra[5].buf.nLen = 8u * 4u;
+    pra[6].buf.pv = g_c_buf;
+    pra[6].buf.nLen = M * K * 2u;
+
+    int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 9, 5, 2, 0, 0), pra);
+    if (rc != 0) {
+        fprintf(stderr, "VK_HMX_MOE_E_INVOKE_ERR rc=0x%x - attempting FastRPC reconnect\n", rc);
+        if (tf_hmx_reconnect() == 0) {
+            rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 9, 5, 2, 0, 0), pra);
+        }
+        if (rc != 0) {
+            fprintf(stderr, "VK_HMX_MOE_E_INVOKE_FAIL_AFTER_RECONNECT rc=0x%x\n", rc);
+            g_ready = 0;
+            return rc;
+        }
+    }
+
+    if (prof_out) for (int i = 0; i < 8; i++) prof_out[i] = g_prof_buf9[i];
     for (uint32_t r = 0; r < M; r++)
         convert_fp16_to_bf16_row(OUT_bf16 + (size_t)r * K, g_c_buf + (size_t)r * K, K);
     return 0;

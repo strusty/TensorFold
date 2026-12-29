@@ -146,6 +146,26 @@ interface hmx_prefill {
         rout sequence<float> PROF,
         rout sequence<unsigned short> OUT_fp16
     );
+
+    /*
+     * Single-expert variant of moe_layer_m: B_q2s is ONE expert (gate, up,
+     * down), gs is 3 floats, weights is M per-row router weights (stride 1).
+     * OUT[m] = weights[m] * MoE_e(A[m]). Used by vk_engine prefill to run
+     * each routed expert's token list on the NPU.
+     */
+    AEEResult moe_expert_m(
+        in sequence<unsigned short> A_fp16,
+        in sequence<octet> B_q2s,
+        in sequence<float> gs,
+        in sequence<float> weights,
+        in long K,
+        in long mi,
+        in long M,
+        in long mode,
+        in long do_prof,
+        rout sequence<float> PROF,
+        rout sequence<unsigned short> OUT_fp16
+    );
 };
 
 #endif
