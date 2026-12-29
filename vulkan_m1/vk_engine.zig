@@ -3670,8 +3670,12 @@ pub const VkQwen4Engine = struct {
     b_qsa_ik_site: VkBuf = undefined,
     b_qsa_iqk_site: VkBuf = undefined,
     b_hmx_mixed_site: VkBuf = undefined,
+    s_site_iqk: i32 = -1,
+    s_site_mixed: i32 = -1,
     qsa_site_layer: u32 = 0,
     qsa_last_row: u32 = 0,
+    qsa_snap_pos: u32 = 0,
+    qsa_site_prep: i32 = -1,
     qsa_chunk_pos0: u32 = 0,
     qsa_chunk_ntok: u32 = 0,
     b_qsa_sc: VkBuf = undefined,
@@ -4017,8 +4021,11 @@ pub const VkQwen4Engine = struct {
         const b_qsa_iq = try VkBuf.alloc(vk, 4 * 128 * 2); // QSA index queries of the current token (shared across sites)
         // QSA indexer 640-row projection output (4x128 query + 128 key); in HMX chunk prefill it holds one row per
         // chunk token (max_t <= 1024), so size it for the chunk when that path is requested.
-        const hmx_iqk_rows: usize = if (want_hmx_prefill and ck_tok_pre > 0 and ck_tok_pre <= 1024) ck_tok_pre else 0;
+        const hmx_iqk_rows: usize = if (ck_tok_pre > 0 and ck_tok_pre <= 1024) ck_tok_pre else 0;
         const b_qsa_iqk = try VkBuf.alloc(vk, @max(@as(usize, m2_mult), hmx_iqk_rows) * 640 * 2);
+        // TF_VK_QSA_DUMP_SITE snapshots of the first indexer site at its own layer (2 tokens).
+        const b_site_iqk = try VkBuf.alloc(vk, 8 * 640 * 2);
+        const b_site_mixed = try VkBuf.alloc(vk, 8 * @as(usize, D) * 2);
         const b_branch = try VkBuf.alloc(vk, m2_mult * D * 2);
         const b_rlog = try VkBuf.alloc(vk, if (want_mtp) m2_mult * RLOG_STRIDE_B else (NE + 1) * 4);
         const b_picks = try VkBuf.alloc(vk, if (want_mtp) m2_mult * PICKS_STRIDE_B else (TK + 1) * 4);
@@ -4898,8 +4905,10 @@ pub const VkQwen4Engine = struct {
             .pf_hist = pf_hist,
             .mtp = mtp_sets,
             .ck = ck,
-            .b_qsa_iqk_site = b_qsa_iqk,
-            .b_hmx_mixed_site = if (ck) |k| (if (k.hmx_on) k.b_hmx_mixed else b_qsa_iqk) else b_qsa_iqk,
+            .b_qsa_iqk_site = b_site_iqk,
+            .b_hmx_mixed_site = b_site_mixed,
+            .s_site_iqk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_COPY_U32, &[_]i32{ b_qsa_iqk.id, b_site_iqk.id }, 2),
+            .s_site_mixed = c.tf_vk_l0_make_set(vk, c.VK_PIPE_COPY_U32, &[_]i32{ b_mixed.id, b_site_mixed.id }, 2),
             .b_h = b_h,
             .b_picks = b_picks,
             .b_ple_emb = b_ple_emb,
@@ -4912,6 +4921,7 @@ pub const VkQwen4Engine = struct {
             .b_qsa_iq_site = first_iq orelse b_qsa_iq,
             .b_qsa_ik_site = first_ik orelse b_qsa_ids,
             .qsa_site_layer = site_layer,
+            .qsa_site_prep = layers[site_layer].s_qsa_idx_prep,
             .b_qsa_ids = b_qsa_ids,
             .b_qsa_sc = b_qsa_sc,
             .b_qsa_iq = b_qsa_iq,
@@ -5307,6 +5317,13 @@ pub const VkQwen4Engine = struct {
                 const pc_ip: PcQsaIdxPrep = .{ .pos = eng.pos, .rd = eng.RD, .iqk_stride = 640, .iqk_off = 0, .iq_out = 0, .eps = eng.mc.eps, .log2base = eng.log2_theta };
                 c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_IDX_PREP, ls.s_qsa_idx_prep, &pc_ip, @sizeOf(PcQsaIdxPrep), 1, 1, 1);
                 c.tf_vk_l0_barrier(vk);
+                if (std.c.getenv("TF_VK_QSA_DUMP_SITE") != null and ls.s_qsa_idx_prep == eng.qsa_site_prep) {
+                    const row_dst: usize = @as(usize, eng.pos & 7);
+                    eng.copyBytes(eng.s_site_iqk, 0, row_dst * 640 * 2, 640 * 2);
+                    eng.copyBytes(eng.s_site_mixed, 0, row_dst * eng.D * 2, eng.D * 2);
+                    c.tf_vk_l0_barrier(vk);
+                    eng.qsa_snap_pos = eng.pos;
+                }
                 if (eng.pos % 4 == 3) {
                     const pc_pl: PcQsaIdxPool = .{ .block0 = complete - 1, .rd = eng.RD, .eps = eng.mc.eps, .log2base = eng.log2_theta };
                     c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_IDX_POOL, ls.s_qsa_idx_pool, &pc_pl, @sizeOf(PcQsaIdxPool), 1, 1, 1);
@@ -5321,6 +5338,10 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_barrier(vk);
                     qa_sparse = 1;
                     qa_nids = eng.qsa_top * 4 + (ntok - complete * 4);
+                    eng.qsa_last_pos = eng.pos;
+                    eng.qsa_last_complete = complete;
+                    eng.qsa_last_nids = qa_nids;
+                    eng.qsa_last_row = 0;
                 }
             }
             const pc_qp: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.pos, .eps = eng.mc.eps, .log2base = eng.log2_theta };
@@ -6151,6 +6172,16 @@ pub const VkQwen4Engine = struct {
         const vk = eng.vk;
         const pc_p: PcQsaIdxPrep = .{ .pos = pos, .rd = eng.RD, .iqk_stride = 640, .iqk_off = iqk_off, .iq_out = 0, .eps = eng.mc.eps, .log2base = eng.log2_theta };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_IDX_PREP, ls.s_qsa_idx_prep, &pc_p, @sizeOf(PcQsaIdxPrep), 1, 1, 1);
+        if (std.c.getenv("TF_VK_QSA_DUMP_SITE") != null and ls.s_qsa_idx_prep == eng.qsa_site_prep) {
+            // 4-row ring (slot = pos & 3) of this site's iqk rows and mixed activations: the last 4 tokens
+            // are the raw keys of the last completed block, the last token's index queries and its IQK row.
+            const row_dst: usize = @as(usize, pos & 7);
+            eng.copyBytes(eng.s_site_iqk, iqk_off * 2, row_dst * 640 * 2, 640 * 2);
+            eng.copyBytes(eng.s_site_mixed, (iqk_off / 640) * eng.D * 2, row_dst * eng.D * 2, eng.D * 2);
+            c.tf_vk_l0_barrier(vk);
+            eng.qsa_snap_pos = pos;
+            eng.qsa_last_row = 0;
+        }
         if (pos % 4 == 3) {
             const pc_pl: PcQsaIdxPool = .{ .block0 = pos / 4, .rd = eng.RD, .eps = eng.mc.eps, .log2base = eng.log2_theta };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_IDX_POOL, ls.s_qsa_idx_pool, &pc_pl, @sizeOf(PcQsaIdxPool), 1, 1, 1);
@@ -6219,12 +6250,13 @@ pub const VkQwen4Engine = struct {
         // + POOL(complete x 128) + IQK(rows x 640) + mixed(rows x D).
         if (std.c.getenv("TF_VK_QSA_DUMP_SITE")) |dp3| {
             const fd3 = std.c.open(dp3, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            std.debug.print("VK_QSA_DUMP_SITE path={s} fd={d} pos={d} complete={d} nids={d}\n", .{ dp3, fd3, eng.qsa_snap_pos, complete, nids });
             if (fd3 >= 0) {
                 defer _ = std.c.close(fd3);
-                const rows: u32 = if (eng.ck) |k| k.max_tok else 1;
+                const rows: u32 = 8;
                 const D: u32 = eng.D;
                 var hdr: [40]u8 = undefined;
-                std.mem.writeInt(u32, hdr[0..4], eng.qsa_last_pos, .little);
+                std.mem.writeInt(u32, hdr[0..4], eng.qsa_snap_pos, .little);
                 std.mem.writeInt(u32, hdr[4..8], complete, .little);
                 std.mem.writeInt(u32, hdr[8..12], nids, .little);
                 std.mem.writeInt(u32, hdr[12..16], eng.qsa_top, .little);
@@ -6238,9 +6270,9 @@ pub const VkQwen4Engine = struct {
                 const sc = eng.b_qsa_sc_site.asF32();
                 const scb = std.mem.sliceAsBytes(sc[0..complete]);
                 _ = std.c.write(fd3, scb.ptr, scb.len);
-                const ids = eng.b_qsa_ids_site.asU32();
-                const idb = std.mem.sliceAsBytes(ids[0..nids]);
-                _ = std.c.write(fd3, idb.ptr, idb.len);
+                const ids3 = eng.b_qsa_ids_site.asU32();
+                const idb3 = std.mem.sliceAsBytes(ids3[0..nids]);
+                _ = std.c.write(fd3, idb3.ptr, idb3.len);
                 const iqb = std.mem.sliceAsBytes(eng.b_qsa_iq_site.asU16()[0 .. 4 * 128]);
                 _ = std.c.write(fd3, iqb.ptr, iqb.len);
                 const ikb = std.mem.sliceAsBytes(eng.b_qsa_ik_site.asU16()[0 .. 4 * 128]);
