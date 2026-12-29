@@ -151,3 +151,41 @@ prefillChunk -> recordFrontM2 (2 tokens/unit), which is the path that matters at
 
 Remaining: m2/mb HMX prefill path (TF_VK_HMX_PREFILL, Hexagon v81) still dense for QSA; snapshots/prefix reuse of
 IK/pools; phone A/B (phone offline since ~03:00); EngineSetup.java MAX_CTX raise (app repo).
+
+## Progress 12-29 (sixth pass: HMX chunk prefill sparse + Adreno device-lost fix; phone A/B)
+
+HEAD: 683304869 (plus this note).
+- vk_engine.zig: in the use_hmx_chunk branch (TF_VK_HMX_PREFILL=1) the QSA attention is now sparse too:
+  * s_qsa_idx_proj_ck per attention site: 640-row index projection via VK_PIPE_Q4_GEMV_SN4_MB, input b_hmx_mixed
+    (the HMX A1 output), output b_qsa_iqk rows 0..n_tok-1 (y_stride 640, tok_off r0 for the stripe); b_qsa_iqk
+    is sized max(m2_mult, ck_tok_pre) * 640 * 2 when HMX prefill is requested.
+  * both HMX A3 paths (128-token striped pipe and the non-piped branch): after the projection + qsa_prep_mb,
+    per token qsaIdxToken(ls, pos0 + r0 + t, (r0 + t) * 640) then that token's qsa_attn_mb (n_tok=1, tok_off
+    r0 + t, sparse/nids) -- same scheme as recordFrontMb; dense dispatch kept when idx_ck is false.
+- qsa_attn_mb split: the 6-binding/sparse qsa_attn_mb.comp FAULTED THE ADRENO 840 (VkSubmitFailed, device lost
+  res=-4) even with sparse=0 -- never exercised on the phone before (it was added at e43c5ff91 and only lavapipe ran
+  it). The dense path is now the ORIGINAL 5-binding qsa_attn_mb.comp (32-byte pc) again; the sparse variant is a
+  new shader qsa_attn_mb_s.comp (6 bindings, 40-byte pc) on new pipe VK_PIPE_QSA_ATTN_MB_S=70, with its own sets
+  (s_qsa_attn_mb_s, s_qsa_attn_d4_s); sparse dispatches pick the _S pipe+set, dense ones the original.
+  Also: the _S shader routes pc.sparse!=0 to the scalar (non-subgroup) loop -- the subgroup-shuffle branch with IDS
+  gathers also faulted (the subgroup path stays dense-only). Dense qsa_attn_mb dispatches now pass 32 pc bytes
+  (QSA_ATTN_MB_DENSE_PC); passing 40 made Adreno drop the push constants and silently run dense.
+- qsa_attn_mb_s.comp: sparse branch bound ntok_max = nids (kept from c9f2a2142).
+
+Verified on the PHONE (S26 Ultra, 192.168.1.221, build /vol1/tensorfold/freya-build128k, 12-29 08:33+):
+- p550, hmx=0 chunk=0 MTP=0 (decode): gate off vs on 94aed88e938df067 both (below threshold unchanged).
+- p550, hmx=1 chunk=1024 PREFILL_MB=1: QSA_IDX=0 vs 1: b3ec9142a1fd7eb6 both (137 blocks < 512 -> dense).
+- essay (128 tok), hmx=1: QSA_IDX=0 vs 1: aae28419c90d57b2 both (below threshold).
+- p2200 (2138 tok), hmx=1 chunk=1024 PREFILL_MB=1, MTP=1: sparse runs through the HMX chunk prefill;
+  VK_QSA_MB pos=2137 complete=534 nids=2050; TOP=512 logits_sha af2bb1c2213f3b15 (twice; dense af2bb1c2213f3b15
+  too -- 512/534 blocks is nearly dense), TOP=64 -> 7df80a41f20cd10c (differs from dense: sparse taken),
+  TOP=500 -> 5e6449783605178d, TOP=300 -> 69032766f119f95a. Dumped IDS sorted, tail 2132..2135.
+  prefill_ms ~41-48s at chunk 1024 (~45-52 tok/s), prefill_expert_loads=13985.
+- NOTE: /data/local/tmp/tf128k must contain libhmx_prefill_skel.so (copied from tf6,
+  md5 fa49140b7a60cb7c542a8747daf0b435); without it VK_HMX: remote_handle_open failed rc=0x80000406 and
+  hmx_prefill=0 (silent GPU fallback).
+- Host: p550 gate off/on 76fcc23b772f4392 both; p550 MTP=1 chunk=256 TOP=64 acae5af665746ed2 (same as fe35b3376).
+
+Remaining: snapshots/prefix reuse of IK/pools; phone sparse-vs-dense numeric check at TOP=512 (logits identical,
+by design 512/534); EngineSetup.java MAX_CTX raise (app repo); app Fast-mode NPU path already sets HMX_PREFILL=1
+and PREFILL_MB=1 so it picks this up.
