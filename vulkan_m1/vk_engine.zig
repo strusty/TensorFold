@@ -2949,7 +2949,7 @@ fn f16ToBf16Row(dst: [*]u16, src: [*]const u16, n: usize) void {
         const f: @Vector(8, f32) = @floatCast(h);
         const u: V = @bitCast(f);
         const lsb: V = (u >> @as(@Vector(8, u5), @splat(16))) & @as(V, @splat(1));
-        const r: V = u + @as(V, @splat(0x7FFF)) + lsb;
+        const r: V = u +% @as(V, @splat(0x7FFF)) +% lsb;
         const o: @Vector(8, u16) = @truncate(r >> @as(@Vector(8, u5), @splat(16)));
         dst[i..][0..8].* = o;
     }
@@ -2957,7 +2957,7 @@ fn f16ToBf16Row(dst: [*]u16, src: [*]const u16, n: usize) void {
         const h: f16 = @bitCast(src[i]);
         const f: f32 = @floatCast(h);
         var u: u32 = @bitCast(f);
-        u += 0x7FFF + ((u >> 16) & 1);
+        u +%= 0x7FFF + ((u >> 16) & 1);
         dst[i] = @truncate(u >> 16);
     }
 }
@@ -3523,9 +3523,12 @@ const ChunkPrefill = struct {
     /// Per-slot packed q2s blob (TF_VK_HMX_MOE): blob[sl] is valid while slot_key_at_pack[sl] == ec.slot_key[sl].
     hmx_moe_slot_blob: []?*anyopaque = &.{},
     hmx_moe_slot_key: []i32 = &.{},
+    hmx_moe_slot_use: []u32 = &.{},
+    hmx_moe_tick: u32 = 0,
     hmx_moe_packed: usize = 0,
     hmx_moe_pack_cap: usize = 512,
     hmx_moe_packs: u64 = 0,
+    hmx_moe_evicts: u64 = 0,
     hmx_moe_gs: [3]f32 = .{ 1, 1, 1 },
     hmx_moe_secs: u64 = 0,
     hmx_moe_pack_secs: u64 = 0,
@@ -4755,6 +4758,8 @@ pub const VkQwen4Engine = struct {
                             @memset(ck.?.hmx_moe_slot_blob, null);
                             ck.?.hmx_moe_slot_key = try a.alloc(i32, ec.full_slots);
                             @memset(ck.?.hmx_moe_slot_key, -1);
+                            ck.?.hmx_moe_slot_use = try a.alloc(u32, ec.full_slots);
+                            @memset(ck.?.hmx_moe_slot_use, 0);
                             if (std.c.getenv("TF_VK_HMX_MOE_PACK_MAX")) |ep| {
                                 ck.?.hmx_moe_pack_cap = std.fmt.parseInt(usize, std.mem.span(ep), 10) catch 512;
                             }
@@ -5141,7 +5146,7 @@ pub const VkQwen4Engine = struct {
                     if (sb) |b| c.tf_hmx_free_weight(b);
                 }
                 if (k.hmx_moe_calls > 0) {
-                    std.debug.print("VK_HMX_MOE_STAT calls={d} total_ms={d} pack_ms={d} packs={d} packed_slots={d}\n", .{ k.hmx_moe_calls, k.hmx_moe_secs / 1_000_000, k.hmx_moe_pack_secs / 1_000_000, k.hmx_moe_packs, k.hmx_moe_packed });
+                    std.debug.print("VK_HMX_MOE_STAT calls={d} total_ms={d} pack_ms={d} packs={d} packed_slots={d} evicts={d}\n", .{ k.hmx_moe_calls, k.hmx_moe_secs / 1_000_000, k.hmx_moe_pack_secs / 1_000_000, k.hmx_moe_packs, k.hmx_moe_packed, k.hmx_moe_evicts });
                 }
             }
             c.tf_hmx_shutdown();
@@ -5151,6 +5156,7 @@ pub const VkQwen4Engine = struct {
             eng.a.free(k.n_uniq);
             if (k.hmx_moe_slot_blob.len > 0) eng.a.free(k.hmx_moe_slot_blob);
             if (k.hmx_moe_slot_key.len > 0) eng.a.free(k.hmx_moe_slot_key);
+            if (k.hmx_moe_slot_use.len > 0) eng.a.free(k.hmx_moe_slot_use);
         }
         eng.ec.deinit(eng.a);
         eng.ple_policy.deinit();
@@ -7543,10 +7549,13 @@ pub const VkQwen4Engine = struct {
                         if (ck.hmx_moe_slot_blob[slu]) |sb| {
                             if (ck.hmx_moe_slot_key[slu] == eng.ec.slot_key[slu]) {
                                 blob = sb;
+                                ck.hmx_moe_tick += 1;
+                                ck.hmx_moe_slot_use[slu] = ck.hmx_moe_tick;
                             } else {
                                 c.tf_hmx_free_weight(sb);
                                 ck.hmx_moe_slot_blob[slu] = null;
                                 ck.hmx_moe_slot_key[slu] = -1;
+                                ck.hmx_moe_slot_use[slu] = 0;
                                 ck.hmx_moe_packed -= 1;
                             }
                         }
@@ -7554,6 +7563,25 @@ pub const VkQwen4Engine = struct {
                             const wslot = eng.ec.weightSlice(slu);
                             const sslot = eng.ec.b_s.ptr[slu * eng.ec.s_stride ..][0..eng.ec.s_stride];
                             const tpk: u64 = nowNs();
+                            // make room in the pack cache: LRU by last use among packed slots
+                            if (ck.hmx_moe_packed >= ck.hmx_moe_pack_cap) {
+                                var victim: usize = 0;
+                                var vuse: u32 = 0xFFFF_FFFF;
+                                for (ck.hmx_moe_slot_blob, 0..) |vb, vi| {
+                                    if (vb != null and ck.hmx_moe_slot_use[vi] < vuse) {
+                                        vuse = ck.hmx_moe_slot_use[vi];
+                                        victim = vi;
+                                    }
+                                }
+                                if (ck.hmx_moe_slot_blob[victim]) |vb| {
+                                    c.tf_hmx_free_weight(vb);
+                                    ck.hmx_moe_slot_blob[victim] = null;
+                                    ck.hmx_moe_slot_key[victim] = -1;
+                                    ck.hmx_moe_slot_use[victim] = 0;
+                                    ck.hmx_moe_packed -= 1;
+                                    ck.hmx_moe_evicts += 1;
+                                }
+                            }
                             if (ck.hmx_moe_packed < ck.hmx_moe_pack_cap) {
                                 const nb = c.tf_hmx_alloc_moe_expert_blob(eng.D, eng.MI);
                                 if (nb) |b| {
@@ -7563,13 +7591,15 @@ pub const VkQwen4Engine = struct {
                                     }
                                     ck.hmx_moe_slot_blob[slu] = b;
                                     ck.hmx_moe_slot_key[slu] = eng.ec.slot_key[slu];
+                                    ck.hmx_moe_tick += 1;
+                                    ck.hmx_moe_slot_use[slu] = ck.hmx_moe_tick;
                                     ck.hmx_moe_packed += 1;
                                     ck.hmx_moe_packs += 1;
                                     blob = b;
                                 }
                             }
                             if (blob == null) {
-                                // pack cap reached (or alloc failed): per-chunk scratch pack, old behaviour
+                                // alloc failed or cap 0: per-chunk scratch pack, old behaviour
                                 if (c.tf_hmx_pack_moe_expert_q2s_into(ck.hmx_moe_blob, wslot.ptr, sslot.ptr, eng.D, eng.MI) != 0) return error.HmxMoePackFailed;
                                 ck.hmx_moe_packs += 1;
                                 blob = ck.hmx_moe_blob;
@@ -7773,7 +7803,7 @@ pub const VkQwen4Engine = struct {
                 t_mtp_ns / 1_000_000,
             });
             if (ck.hmx_moe_calls > 0) {
-                std.debug.print("VK_HMX_MOE_CHUNK calls={d} total_ms={d} pack_ms={d} packs={d} slots={d}\n", .{ ck.hmx_moe_calls, ck.hmx_moe_secs / 1_000_000, ck.hmx_moe_pack_secs / 1_000_000, ck.hmx_moe_packs, ck.hmx_moe_packed });
+                std.debug.print("VK_HMX_MOE_CHUNK calls={d} total_ms={d} pack_ms={d} packs={d} slots={d} evicts={d}\n", .{ ck.hmx_moe_calls, ck.hmx_moe_secs / 1_000_000, ck.hmx_moe_pack_secs / 1_000_000, ck.hmx_moe_packs, ck.hmx_moe_packed, ck.hmx_moe_evicts });
                 ck.hmx_moe_secs = 0; ck.hmx_moe_pack_secs = 0;
             }
         }
