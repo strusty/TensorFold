@@ -74,3 +74,38 @@ SHARED_GUA_Q4 + shared-down cost ~6-7 ms/token (13-14% of the 48.4 ms/token GPU 
 overhead (120 calls/token). So HMX is expected to be at best a small win at M=1 — the
 shared expert is bandwidth-bound on both engines. Accuracy: HMX is fp16 internally vs
 bf16 on GPU, so logits_sha will differ slightly (~1e-3 rel, cf. Q2_HMX_NOTE.md).
+
+## GDN q/z/b/a fusion (2026-12-29, TF_VK_GDN_FUSED, default on; =0 for the old 4-dispatch path)
+
+What changed: `shaders/gdn_q4_fused.comp` + `VK_PIPE_GDN_FUSED` (66) in vk_engine.zig.
+One dispatch (gx=(CH+VW+2*VH+15)/16 = 772 for D=2048/CH=8192/VW=4096/VH=32) replaces the
+four Q4_GEMV dispatches for qkv/z/b/a. 14 bindings: X, then {W,S,B} x 4 matrices, then Y
+(b_gdn_in).  Each 16-column workgroup is inside one matrix (CH=8192, VW=4096, VH=32 are
+16-aligned); push constant carries k, total, n_qkv, n_z, n_b. Math is q4_gemv.comp verbatim
+(same 16-lane sub-warp, same dot8_q4/xor_reduce16/bf16 store) -> bit-identical output.
+
+Ops dump attribution (essay, 32 tok, MTP=0, 16 decode tokens, last 640 submits = 16 tok x 40
+layers, GPU ms/token):
+
+| group | off | on | delta |
+|---|---|---|---|
+| GDN qkv/z/b/a (29:2 -> 66:772) | 10.28 | 8.08 | -2.20 ms/tok (-21%) |
+| total decode GPU | 47.20 | 45.18 | -2.02 ms/tok |
+
+So the fusion removes 2.2 ms/token of GPU time (~4.7% of decode GPU, ~21% of the GDN group).
+Per-dispatch the group went 351 us/dispatch x4 to 276 us for the single fused dispatch:
+the 4 tiny gemvs were paying a ~75 us fixed cost each; the fused one still has one.
+
+End-to-end on the phone (essay, 32 tok, MTP=0, 6 runs): decode_ms off 2884/2909/3344/
+3003/4104/4022/3843 vs on 2862/3389/2921/2856/4077/4121/4152 -- phone thermal noise
+(7.5-10.9 tok/s) swamps the ~2 ms/token GPU gain, so decode_ms is NOT a reliable signal
+here. logits_sha is identical in every run: 7505188e2b9a97d4 (32 tok) and
+22f9e48a2e0d53ea (64 tok), so the fused math is bit-exact.
+
+## Next targets (GPU ms/token, MTP=0, 32-tok ops dump, off-build)
+
+- shared expert gate/up (35:64, 7.09) + shared down inside 30:512 (~3 ms of 6.48)
+- LM head (29:15520, 5.60) -- one dispatch, pure bandwidth
+- HC inject bf16 (2:4, 5.79) and HC_WB_NORM (0:1, 2.88) -- both 78 dispatches/token
+- q/k/v + wout/o_proj (30:512, 6.48 incl. shared down) and qsa k+v (30:128, 2.50)
+- GDN front/recur (5:32, 2.69) and router (16:129, 0.91)
