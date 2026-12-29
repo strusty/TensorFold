@@ -2991,6 +2991,10 @@ const LayerSets = struct {
     s_qsa_idx_score: i32 = -1,
     s_qsa_idx_select: i32 = -1,
     s_qsa_idx_proj_mb: i32 = -1,
+    s_qsa_idx_proj_ck: i32 = -1, // HMX chunk prefill: 640-row projection from b_hmx_mixed into b_qsa_iqk
+    iw_w_id: i32 = -1,
+    iw_s_id: i32 = -1,
+    iw_b_id: i32 = -1,
     b_qsa_ids_id: i32 = -1,
     b_qsa_sc_id: i32 = -1,
     s_qsa_prep_mb: i32 = -1,
@@ -3995,7 +3999,10 @@ pub const VkQwen4Engine = struct {
         const b_qsa_ids = try VkBuf.alloc(vk, 2052 * 4); // QSA selected token ids (sparse attention), unused while sparse=0
         const b_qsa_sc = try VkBuf.alloc(vk, ((MAX_CTX + 3) / 4 + 1) * 4); // QSA index block scores
         const b_qsa_iq = try VkBuf.alloc(vk, 4 * 128 * 2); // QSA index queries of the current token (shared across sites)
-        const b_qsa_iqk = try VkBuf.alloc(vk, m2_mult * 640 * 2); // QSA indexer 640-row projection output (4x128 query + 128 key)
+        // QSA indexer 640-row projection output (4x128 query + 128 key); in HMX chunk prefill it holds one row per
+        // chunk token (max_t <= 1024), so size it for the chunk when that path is requested.
+        const hmx_iqk_rows: usize = if (want_hmx_prefill and ck_tok_pre > 0 and ck_tok_pre <= 1024) ck_tok_pre else 0;
+        const b_qsa_iqk = try VkBuf.alloc(vk, @max(@as(usize, m2_mult), hmx_iqk_rows) * 640 * 2);
         const b_branch = try VkBuf.alloc(vk, m2_mult * D * 2);
         const b_rlog = try VkBuf.alloc(vk, if (want_mtp) m2_mult * RLOG_STRIDE_B else (NE + 1) * 4);
         const b_picks = try VkBuf.alloc(vk, if (want_mtp) m2_mult * PICKS_STRIDE_B else (TK + 1) * 4);
@@ -4187,6 +4194,9 @@ pub const VkQwen4Engine = struct {
                     @memset(b_pool.asU16(), 0);
                     ls.b_qsa_iqn_id = iqn.id;
                     ls.b_qsa_ikn_id = ikn.id;
+                    ls.iw_w_id = iw.w.id;
+                    ls.iw_s_id = iw.s.id;
+                    ls.iw_b_id = iw.b.id;
                     ls.b_qsa_ik_id = b_ik.id;
                     ls.b_qsa_pool_id = b_pool.id;
                     ls.s_qsa_idx_proj = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, iw.w.id, iw.s.id, iw.b.id, b_qsa_iqk.id }, 5);
@@ -4712,6 +4722,11 @@ pub const VkQwen4Engine = struct {
                         if (!ls_q.is_linear) {
                             ls_q.s_qsa_prep_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP_MB, &[_]i32{ b_hq.id, ls_q.b_qn_id, ls_q.b_kn_id, b_qm.id, ls_q.b_kc_id, ls_q.b_vc_id }, 6);
                             ls_q.s_qsa_attn_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id, if (ls_q.b_qsa_ids_id >= 0) ls_q.b_qsa_ids_id else b_qsa_ids.id }, 6);
+                            if (q4_mode and ls_q.b_qsa_iqn_id >= 0 and ls_q.iw_w_id >= 0) {
+                                // 640-row index projection for the chunk tokens: input is the HMX mixed activation
+                                // b_hmx_mixed (same rows the HMX q/k/v gemm reads), output b_qsa_iqk rows 0..max_t-1
+                                ls_q.s_qsa_idx_proj_ck = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN4_MB, &[_]i32{ b_hm.id, ls_q.iw_w_id, ls_q.iw_s_id, ls_q.iw_b_id, b_qsa_iqk.id }, 5);
+                            }
                         }
                     }
                     std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
@@ -7169,10 +7184,29 @@ pub const VkQwen4Engine = struct {
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_MB, ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
                             stripe_bank ^= @as(u32, @intCast((m / 2) & 1));
                         } else {
+                            // 640-row index projection for this stripe's tokens: input is the mixed activation
+                            // b_hmx_mixed rows r0..r0+m-1 (the same rows the HMX q/k/v gemm read), output b_qsa_iqk
+                            // row (r0 + t) per token (y_stride 640, tok_off r0).
+                            const idx_ck = eng.qsa_idx and ls.s_qsa_idx_proj_ck >= 0;
+                            if (idx_ck) {
+                                const pc_ipc: PcQ4SnMb = .{ .n = 640, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = 640, .n_tok = m, .tok_off = r0 };
+                                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN4_MB, ls.s_qsa_idx_proj_ck, &pc_ipc, @sizeOf(PcQ4SnMb), (640 + 3) / 4, (m + 3) / 4, 1);
+                            }
                             const pc_qp_mb: PcQsaPrepMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .eps = eng.mc.eps, .log2base = eng.log2_theta, .tok_off = r0 };
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, m, 1);
-                            const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (m + 3) / 4, 1);
+                            if (idx_ck) {
+                                // Per token: indexer chain (prep/pool/score/select into the site's IDS) then that
+                                // token's attention, because the next token's select overwrites IDS.
+                                for (0..m) |ti| {
+                                    const t: u32 = @intCast(ti);
+                                    const qsp = eng.qsaIdxToken(ls, pos0 + r0 + t, (r0 + t) * 640);
+                                    const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0 + t, .n_tok = 1, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 + t, .sparse = qsp.sparse, .nids = qsp.nids };
+                                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
+                                }
+                            } else {
+                                const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 };
+                                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (m + 3) / 4, 1);
+                            }
                         }
                         if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
                         gpu_in_flight = true;
@@ -7227,6 +7261,12 @@ pub const VkQwen4Engine = struct {
                     eng.pos = @intCast(pos0 + (n_units - 1) * 2);
                     eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
                 } else if (!ls.is_linear and ck.qsa_mb_on) {
+                    const idx_ck = eng.qsa_idx and ls.s_qsa_idx_proj_ck >= 0;
+                    if (idx_ck) {
+                        // 640-row index projection for all chunk tokens from b_hmx_mixed into b_qsa_iqk
+                        const pc_ipc: PcQ4SnMb = .{ .n = 640, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = 640, .n_tok = n_tok };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN4_MB, ls.s_qsa_idx_proj_ck, &pc_ipc, @sizeOf(PcQ4SnMb), (640 + 3) / 4, (n_tok + 3) / 4, 1);
+                    }
                     const pc_qp_mb: PcQsaPrepMb = .{
                         .nq = eng.NQ,
                         .nkv = eng.NKV,
@@ -7240,16 +7280,25 @@ pub const VkQwen4Engine = struct {
                     };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, n_tok, 1);
                     const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
-                    const pc_qa_mb: PcQsaAttnMb = .{
-                        .nq = eng.NQ,
-                        .nkv = eng.NKV,
-                        .hd = eng.HD,
-                        .pos0 = pos0,
-                        .n_tok = n_tok,
-                        .qsa_pw = eng.QSA_PW,
-                        .scale = sc,
-                    };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
+                    if (idx_ck) {
+                        for (0..n_tok) |ti| {
+                            const t: u32 = @intCast(ti);
+                            const qsp = eng.qsaIdxToken(ls, pos0 + t, t * 640);
+                            const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + t, .n_tok = 1, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = t, .sparse = qsp.sparse, .nids = qsp.nids };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
+                        }
+                    } else {
+                        const pc_qa_mb: PcQsaAttnMb = .{
+                            .nq = eng.NQ,
+                            .nkv = eng.NKV,
+                            .hd = eng.HD,
+                            .pos0 = pos0,
+                            .n_tok = n_tok,
+                            .qsa_pw = eng.QSA_PW,
+                            .scale = sc,
+                        };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
+                    }
                 } else {
                     for (0..n_units) |u| {
                         eng.pos = @intCast(pos0 + u * 2);
