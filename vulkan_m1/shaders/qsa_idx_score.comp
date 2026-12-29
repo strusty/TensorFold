@@ -1,0 +1,36 @@
+#version 450
+#include "common.glsl"
+
+// QSA index score: score(block) = sum over NI=4 index heads of max(q_h . pooled[block], 0) / sqrt(128).
+// Dispatch: (nblocks, 1, 1) with 128 threads (1 thread per index dim d=0..127); one workgroup per block.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer IqBuf { uint16_t IQ[]; };      // [4 * 128] index queries of this token
+layout(set = 0, binding = 1) readonly buffer PoolBuf { uint16_t POOL[]; };  // [nblocks * 128]
+layout(set = 0, binding = 2) writeonly buffer ScoreBuf { float SC[]; };     // [nblocks]
+
+layout(push_constant) uniform PC {
+    uint block0;   // first block index of this dispatch
+    uint complete; // number of completed blocks
+} pc;
+
+shared float sh_dot[128];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint block = pc.block0 + gl_WorkGroupID.x;
+    if (block >= pc.complete) return;
+    float k = bf(POOL[block * 128u + d]);
+    float total = 0.0;
+    for (uint h = 0u; h < 4u; ++h) {
+        sh_dot[d] = bf(IQ[h * 128u + d]) * k;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (d < s) sh_dot[d] += sh_dot[d + s];
+            barrier();
+        }
+        total += max(sh_dot[0], 0.0);
+        barrier();
+    }
+    if (d == 0u) SC[block] = total * 0.08838834764831845; // 1 / sqrt(128)
+}

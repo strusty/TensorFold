@@ -1,0 +1,55 @@
+#version 450
+#include "common.glsl"
+
+// QSA index pool: one completed block of RATIO=4 tokens -> pooled index key [128].
+// mean of the 4 raw index keys (rounded to bf16), RMSNorm (x (1 + k_layernorm gamma)), partial RoPE (first RD=64 dims,
+// non-interleaved halves) at the block first position.
+// Dispatch: (nblocks, 1, 1) with 128 threads (1 thread per index dim d=0..127).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer IkBuf { uint16_t IK[]; };      // [max_ctx * 128] raw index keys
+layout(set = 0, binding = 1) readonly buffer KNormBuf { float KN[]; };      // [128] (1 + k_layernorm gamma)
+layout(set = 0, binding = 2) writeonly buffer PoolBuf { uint16_t POOL[]; }; // [nblocks * 128]
+
+layout(push_constant) uniform PC {
+    uint block0;    // first block index of this dispatch
+    uint rd;        // 64
+    float eps;      // 1e-6
+    float log2base; // log2(1e7)
+} pc;
+
+shared float sh_ss[128];
+shared float sh_norm[128];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint block = pc.block0 + gl_WorkGroupID.x;
+    uint first = block * 4u;
+
+    float sum = 0.0;
+    for (uint i = 0u; i < 4u; ++i) sum += bf(IK[(first + i) * 128u + d]);
+    float x = cut(sum * 0.25);
+
+    sh_ss[d] = x * x;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (d < s) sh_ss[d] += sh_ss[d + s];
+        barrier();
+    }
+    float inv = inversesqrt(sh_ss[0] / 128.0 + pc.eps);
+    sh_norm[d] = cut((x * inv) * KN[d]);
+    barrier();
+
+    uint hr = pc.rd >> 1u;
+    uint i = d % hr;
+    float freq = exp2(-(float(i) / float(hr)) * pc.log2base);
+    float angle = float(first) * freq;
+    float co = cos(angle);
+    float si = sin(angle);
+    float out_v = sh_norm[d];
+    if (d < pc.rd) {
+        out_v = (d < hr) ? (sh_norm[d] * co - sh_norm[d + hr] * si)
+                         : (sh_norm[d - hr] * si + sh_norm[d] * co);
+    }
+    POOL[block * 128u + d] = to_bf16(out_v);
+}

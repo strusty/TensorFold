@@ -1,0 +1,66 @@
+#version 450
+#include "common.glsl"
+
+// QSA index select: top-512 blocks by score (ties: earlier block), kept in position order, then the tokens of the
+// unfinished last block appended. Radix select over 4 byte passes in one workgroup (after qwen4_qsa.comp).
+// Dispatch: (1, 1, 1) with 256 threads.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ScoreBuf { float SC[]; };     // [complete]
+layout(set = 0, binding = 1) writeonly buffer SelBuf { uint IDS[]; };      // [2052] token ids
+
+layout(push_constant) uniform PC {
+    uint complete; // number of completed blocks (> 512)
+    uint ntok;     // tokens written so far (pos + 1)
+    uint top;      // 512
+    uint ratio;    // 4
+} pc;
+
+shared uint hist[256];
+shared uint cutk;
+shared uint needed;
+
+uint key(float v) {
+    uint b = floatBitsToUint(v);
+    return (b & 0x80000000u) != 0u ? ~b : b | 0x80000000u;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (t == 0u) {
+        cutk = 0u;
+        needed = pc.top;
+    }
+    barrier();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[t] = 0u;
+        barrier();
+        for (uint i = t; i < pc.complete; i += 256u) {
+            uint k = key(SC[i]);
+            if (shift == 24 || (k >> uint(shift + 8)) == (cutk >> uint(shift + 8))) atomicAdd(hist[(k >> uint(shift)) & 255u], 1u);
+        }
+        barrier();
+        if (t == 0u) {
+            for (int bin = 255; bin >= 0; --bin) {
+                uint n = hist[bin];
+                if (needed <= n) {
+                    cutk |= uint(bin) << uint(shift);
+                    break;
+                }
+                needed -= n;
+            }
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        uint at = 0u;
+        uint equal = needed;
+        for (uint i = 0u; i < pc.complete; ++i) {
+            uint k = key(SC[i]);
+            if (k == cutk && equal != 0u) --equal;
+            else if (k <= cutk) continue;
+            for (uint j = 0u; j < pc.ratio; ++j) IDS[at++] = i * pc.ratio + j;
+        }
+        for (uint i = pc.complete * pc.ratio; i < pc.ntok; ++i) IDS[at++] = i;
+    }
+}
