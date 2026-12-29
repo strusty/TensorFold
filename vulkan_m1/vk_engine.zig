@@ -77,6 +77,7 @@ const c = struct {
     pub const VK_PIPE_QSA_IDX_POOL: u32 = 67;
     pub const VK_PIPE_QSA_IDX_SCORE: u32 = 68;
     pub const VK_PIPE_QSA_IDX_SELECT: u32 = 69;
+    pub const VK_PIPE_QSA_ATTN_MB_S: u32 = 70; // sparse id-list variant of VK_PIPE_QSA_ATTN_MB (6 bindings, 40 B pc)
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -188,6 +189,7 @@ const spv_moe_q2_down_mb_4b_p1 align(4) = @embedFile("shaders/spv/moe_q2_down_mb
 const spv_moe_q2_down_mb_4b_p24 align(4) = @embedFile("shaders/spv/moe_q2_down_mb_4b_p24.spv").*;
 const spv_qsa_prep_mb align(4) = @embedFile("shaders/spv/qsa_prep_mb.spv").*;
 const spv_qsa_attn_mb align(4) = @embedFile("shaders/spv/qsa_attn_mb.spv").*;
+const spv_qsa_attn_mb_s align(4) = @embedFile("shaders/spv/qsa_attn_mb_s.spv").*;
 const spv_q4_gemv_sn_mb align(4) = @embedFile("shaders/spv/q4_gemv_sn_mb.spv").*;
 const spv_bf16_gemv_mb align(4) = @embedFile("shaders/spv/bf16_gemv_mb.spv").*;
 const spv_hc_up_mix_q4_mb align(4) = @embedFile("shaders/spv/hc_up_mix_q4_mb.spv").*;
@@ -2999,6 +3001,7 @@ const LayerSets = struct {
     b_qsa_sc_id: i32 = -1,
     s_qsa_prep_mb: i32 = -1,
     s_qsa_attn_mb: i32 = -1,
+    s_qsa_attn_mb_s: i32 = -1,
     s_attn_norm_mb: i32 = -1,
     s_attn_down_mb: i32 = -1,
     s_attn_inj_mb: i32 = -1,
@@ -3051,6 +3054,7 @@ const LayerSets = struct {
     s_v_d4: i32 = -1,
     s_qsa_prep_d4: i32 = -1,
     s_qsa_attn_d4: i32 = -1,
+    s_qsa_attn_d4_s: i32 = -1,
     s_wout_d4: i32 = -1,
     s_mlp_down_d4: i32 = -1,
     s_mlp_inj_d4: i32 = -1,
@@ -3874,7 +3878,7 @@ pub const VkQwen4Engine = struct {
             if (use_4bank) spv(&spv_moe_gate_up_silu_q2_mb_4b, 11, 32) else spv(&spv_moe_gate_up_silu_q2_mb, 9, 32),
             if (use_4bank) spv(&spv_moe_q2_down_mb_4b, 10, 32) else spv(&spv_moe_q2_down_mb, 8, 32),
             spv(&spv_qsa_prep_mb, 6, 40),
-            spv(&spv_qsa_attn_mb, 6, 40),
+            spv(&spv_qsa_attn_mb, 5, 32),
             spv(&spv_q4_gemv_sn_mb, 5, 32),
             spv(&spv_bf16_gemv_mb, 3, 28),
             spv(&spv_hc_up_mix_q4_mb, 6, 20),
@@ -3896,6 +3900,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_qsa_idx_pool, 3, 16),
             spv(&spv_qsa_idx_score, 3, 8),
             spv(&spv_qsa_idx_select, 2, 16),
+            spv(&spv_qsa_attn_mb_s, 6, 40),
         };
         const vk = (if (!use_parts) c.tf_vk_l0_open(&pipes, pipes.len) else blk: {
             pipes[c.VK_PIPE_MOE_NVFP4] = if (exp_bits == 2) spv(&spv_moe_q2_p, 8, 36) else if (exp_bits == 3) spv(&spv_moe_q3_p, 8, 36) else spv(&spv_moe_nvfp4_p, 8, 36);
@@ -4243,7 +4248,8 @@ pub const VkQwen4Engine = struct {
                     ls.s_k_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_mixed.id, wk.w.id, wk.s.id, wk.b.id, b_qsa_in.id }, 5);
                     ls.s_v_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_mixed.id, wv.w.id, wv.s.id, wv.b.id, b_qsa_in.id }, 5);
                     ls.s_qsa_prep_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP_MB, &[_]i32{ b_qsa_in.id, qn.id, kn.id, b_qsa_q.id, b_kc.id, b_vc.id }, 6);
-                    ls.s_qsa_attn_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id, if (ls.b_qsa_ids_id >= 0) ls.b_qsa_ids_id else b_qsa_ids.id }, 6);
+                    ls.s_qsa_attn_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id }, 5);
+                    ls.s_qsa_attn_d4_s = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB_S, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id, if (ls.b_qsa_ids_id >= 0) ls.b_qsa_ids_id else b_qsa_ids.id }, 6);
                     ls.s_wout_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_qsa_out.id, wo.w.id, wo.s.id, wo.b.id, b_branch.id }, 5);
                 }
             }
@@ -4721,7 +4727,8 @@ pub const VkQwen4Engine = struct {
                     for (&layers) |*ls_q| {
                         if (!ls_q.is_linear) {
                             ls_q.s_qsa_prep_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP_MB, &[_]i32{ b_hq.id, ls_q.b_qn_id, ls_q.b_kn_id, b_qm.id, ls_q.b_kc_id, ls_q.b_vc_id }, 6);
-                            ls_q.s_qsa_attn_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id, if (ls_q.b_qsa_ids_id >= 0) ls_q.b_qsa_ids_id else b_qsa_ids.id }, 6);
+                            ls_q.s_qsa_attn_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id }, 5);
+                            ls_q.s_qsa_attn_mb_s = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB_S, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id, if (ls_q.b_qsa_ids_id >= 0) ls_q.b_qsa_ids_id else b_qsa_ids.id }, 6);
                             if (q4_mode and ls_q.b_qsa_iqn_id >= 0 and ls_q.iw_w_id >= 0) {
                                 // 640-row index projection for the chunk tokens: input is the HMX mixed activation
                                 // b_hmx_mixed (same rows the HMX q/k/v gemm reads), output b_qsa_iqk rows 0..max_t-1
@@ -6253,7 +6260,7 @@ pub const VkQwen4Engine = struct {
                 const t: u32 = @intCast(ti);
                 const qsp = eng.qsaIdxToken(ls, eng.pos + t, t * 640);
                 const pc_qa: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = eng.pos + t, .n_tok = 1, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = t, .sparse = qsp.sparse, .nids = qsp.nids };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_d4, &pc_qa, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
+                c.tf_vk_l0_dispatch(vk, if (qsp.sparse != 0) c.VK_PIPE_QSA_ATTN_MB_S else c.VK_PIPE_QSA_ATTN_MB, if (qsp.sparse != 0) ls.s_qsa_attn_d4_s else ls.s_qsa_attn_d4, &pc_qa, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
             }
             const pc_wo: PcQ4SnMb = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
             eng.dispatchGemvMb(ls.s_wout_d4, &pc_wo, eng.D, y_grp, true);
@@ -7201,7 +7208,7 @@ pub const VkQwen4Engine = struct {
                                     const t: u32 = @intCast(ti);
                                     const qsp = eng.qsaIdxToken(ls, pos0 + r0 + t, (r0 + t) * 640);
                                     const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0 + t, .n_tok = 1, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 + t, .sparse = qsp.sparse, .nids = qsp.nids };
-                                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
+                                    c.tf_vk_l0_dispatch(vk, if (qsp.sparse != 0) c.VK_PIPE_QSA_ATTN_MB_S else c.VK_PIPE_QSA_ATTN_MB, if (qsp.sparse != 0) ls.s_qsa_attn_mb_s else ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
                                 }
                             } else {
                                 const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 };
@@ -7285,7 +7292,7 @@ pub const VkQwen4Engine = struct {
                             const t: u32 = @intCast(ti);
                             const qsp = eng.qsaIdxToken(ls, pos0 + t, t * 640);
                             const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + t, .n_tok = 1, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = t, .sparse = qsp.sparse, .nids = qsp.nids };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
+                            c.tf_vk_l0_dispatch(vk, if (qsp.sparse != 0) c.VK_PIPE_QSA_ATTN_MB_S else c.VK_PIPE_QSA_ATTN_MB, if (qsp.sparse != 0) ls.s_qsa_attn_mb_s else ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
                         }
                     } else {
                         const pc_qa_mb: PcQsaAttnMb = .{
