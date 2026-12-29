@@ -14,6 +14,8 @@ import numpy as np
 test_bin, work = sys.argv[1], sys.argv[2]
 K = int(sys.argv[3]) if len(sys.argv) > 3 else 2048
 MI = int(sys.argv[4]) if len(sys.argv) > 4 else 512
+MODE = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+DO_PROF = int(sys.argv[6]) if len(sys.argv) > 6 else 0
 D = K
 E = 8
 rng = np.random.default_rng(4242)
@@ -92,13 +94,14 @@ def adb(*a, **kw):
     return subprocess.run([ADB, '-s', SER, *a], check=True, **kw)
 
 for f in ('moe_w_q2.bin', 'moe_s_fp8.bin', 'moe_x_bf16.bin', 'moe_gs.f32',
-          'moe_w.f32', os.path.basename(test_bin)):
+          'moe_w.f32', 'libtensorfold_vulkan.so', os.path.basename(test_bin)):
     adb('push', os.path.join(work, f), '/data/local/tmp/tf4/' + f)
+adb('push', os.path.join(work, 'hmx/libhmx_prefill_skel.so'), '/data/local/tmp/tf4/libhmx_prefill_skel.so')
 
 tbn = os.path.basename(test_bin)
 cmd = (f"cd /data/local/tmp/tf4 && LD_LIBRARY_PATH=/data/local/tmp/tf4 "
        f"ADSP_LIBRARY_PATH=\"/data/local/tmp/tf4;/vendor/lib/rfsa/dsp/sdk;/vendor/lib/rfsa/adsp\" "
-       f"./{tbn} moe_w_q2.bin moe_s_fp8.bin moe_x_bf16.bin moe_gs.f32 moe_w.f32 {K} {MI} moe_out.bin")
+       f"./{tbn} moe_w_q2.bin moe_s_fp8.bin moe_x_bf16.bin moe_gs.f32 moe_w.f32 {K} {MI} moe_out.bin {MODE} {DO_PROF}")
 print('$', cmd)
 r = subprocess.run([ADB, '-s', SER, 'shell', cmd], capture_output=True, text=True)
 print(r.stdout, r.stderr)

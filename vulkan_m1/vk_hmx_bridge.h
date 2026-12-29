@@ -142,6 +142,32 @@ int tf_hmx_moe_layer_bf16(
     uint32_t mi
 );
 
+/* fp8-scale compressed variant: 10,240 B tiles (8192 w + 2048 fp8 E4M3). */
+size_t tf_hmx_q2f8_bytes(uint32_t n_out, uint32_t k_in);
+size_t tf_hmx_moe_layer_q2f8_bytes(uint32_t K, uint32_t mi);
+void *tf_hmx_pack_moe_layer_q2f8(const uint8_t *w_q2_8, const uint8_t *s_fp8_8, uint32_t K, uint32_t mi);
+
+/* Host-timed microbench (op 0 raw read, 1 dequant fp16, 2 hmx mpy,
+ * 3 one matrix dequant+mpy, 4 dequant fp8 compressed). ms/op in *ms_out. */
+int tf_hmx_moe_bench(const void *B_rpcmem, uint32_t K, uint32_t mi,
+                     uint32_t op, uint32_t n_iter, double *ms_out);
+
+/* mode 0 = fp16-scale tiles (16384 B), mode 1 = fp8-scale tiles (10240 B).
+ * prof_out (8 floats, may be NULL): [0]=raw_read_ms [1]=dequant_ms [2]=hmx_ms
+ * [3]=one_matrix_ms [4]=raw_read_fp8_ms [5]=dequant_fp8_ms [6..7]=0. */
+int tf_hmx_moe_layer_x(
+    const uint16_t *A_bf16,
+    const void *B_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint16_t *OUT_bf16,
+    uint32_t K,
+    uint32_t mi,
+    uint32_t mode,
+    int do_prof,
+    float *prof_out
+);
+
 #ifdef __cplusplus
 }
 #endif
