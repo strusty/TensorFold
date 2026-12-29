@@ -206,6 +206,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
         break :blk false;
     };
+    if (std.c.getenv("TF_VK_PREFIX_DBG") != null) {
+        var mism: usize = 0;
+        while (mism < prev_len and mism < ids.len and eng.stepped_ids[mism] == ids[mism]) : (mism += 1) {}
+        std.debug.print("VK_PREFIX_DBG prev_len={d} ids_len={d} mtp_pos={d} has_mtp={} first_mismatch={d} old={any} new={any}\n", .{ prev_len, ids.len, eng.mtp_pos, eng.has_mtp, mism, eng.stepped_ids[mism -| 2 .. @min(prev_len, mism + 4)], ids[mism -| 2 .. @min(ids.len, mism + 4)] });
+    }
     if (!disable_reuse and prev_len > 0 and ids.len > prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
         prefill_start = prev_len;
         if (eng.has_mtp) {
