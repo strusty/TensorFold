@@ -6,12 +6,12 @@ Model: D=2048, S=4 (W=8192), LR=256, MI=512, CH=8192, VW=4096, VH=32, NQ=16, NKV
 
 | dump pipe | gx | dispatch site | what it is |
 |---|---|---|---|
-| 29 Q4_GEMV | 2 | recordFront: gdn qkv/z/b/a (4 dispatches per linear layer) | GDN projections, Q4_GEMV (n>=... uses p_gemv) |
-| 29 Q4_GEMV | 128 | recordFront: qsa q (non-linear layers) | full-attn q_proj (NQ*2*HD=8192) |
+| 29 Q4_GEMV | 2 | recordFront: gdn qkv/z/b/a (4 nb dispatches, one barrier) | GDN q/z/b/a projections; group is labelled by the last one (a: VH=32 -> gx=2) |
+| 29 Q4_GEMV | 128 | recordFront: PLE key (W=8192 -> gx 512) + PLE val (D=2048 -> gx 128) | PLE kv projection, layer 1 only |
 | 29 Q4_GEMV | 16 | recordFront: final_down | final HC down (LR=256) |
 | 29 Q4_GEMV | 15520 | step(): s_lm_head | LM head (VOCAB=248320) |
 | 30 Q4_GEMV_SN | 512 | recordFront: wout (linear) / o_proj (qsa) | attention output projection |
-| 30 Q4_GEMV_SN | 128 | recordFront: qsa k, v | full-attn k_proj/v_proj |
+| 30 Q4_GEMV_SN | 128 | recordFront: qsa q (29:512) + k (30:128) + v (30:128), one barrier group | full-attn q/k/v projections (10 layers) |
 | 30 Q4_GEMV_SN | 512 | recordMoe: ls.s_sh_down | **shared-expert down** (D=2048, K=MI=512) |
 | 35 SHARED_GUA_Q4 | 64 | recordMoe: ls.s_sh_gua | **shared-expert gate+up+SwiGLU fused** (MI=512, K=D=2048) |
 | 45/46 MOE_*_MB | - | recordMoeMb | routed experts (mb path) |
