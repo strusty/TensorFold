@@ -194,3 +194,53 @@ DSP layer is ~1.7x slower than the whole GPU decode. It is memory-bound:
 already at its DDR streaming limit and cannot win by compute changes — a win
 would need smaller packed weights (fp8 scales kept compressed instead of
 unpacked to fp16 halves the blob) or fewer expert bytes per token.
+
+## Profiling the 2.7 ms + fp8-scale compressed tile (commit on freya/s26u-tricks)
+
+Host-timed microbench (method 7 `moe_bench`, bridge `tf_hmx_moe_bench`) splits
+the layer into its pieces. 10 iters/op, FastRPC round trip included (overhead
+0.04 ms). K=2048, mi=512, 8 experts, 384 tiles of 16,384 B (12.58 MB blob):
+
+| op | ms | what |
+|---|---|---|
+| raw read (hvx_sum_blob, 12.58 MB) | 0.87-0.91 | ~14 GB/s DDR streaming (not 4.7 GB/s) |
+| dequant-only, all 384 tiles, no prefetch | 5.5-5.9 | DDR latency bound (single tile at a time) |
+| dequant-only with l2fetch prefetch | 1.04-1.09 | 5x faster: prefetch hides the latency |
+| HMX mpy only (2 x 16 sub-k per tile, 384x) | 0.10-0.13 | HMX is essentially free |
+| one 512x2048 matrix (32 tiles deq+mpy) | 0.09-0.12 | 0.10 ms, not 0.24 ms (warm VTCM) |
+| per-tile body (pf + deq + 2 mpy + deint + add) x384 | 1.33-1.35 | full inner loop |
+| epilogue (silu x8 + wsum x8 + pack x8 + final) | 0.74-0.77 | silu 0.39, wsum 0.31, pack 0.08, final 0.03 |
+| full layer | 2.6-2.9 | = 1.35 tile body + 0.74 epilogue + ~0.5 act pack/gemm call/first-tile |
+
+So of the 2.7 ms: ~50% is the dequant+HMX per-tile loop (of which dequant
+with prefetch ~1.07 ms, HMX ~0.12 ms), ~28% is the scalar epilogue
+(silu(g)*u and weighted sum in fp32 C loops), the rest is activation packing,
+per-call setup and FastRPC. Memory is NOT the limit: raw read of 12.58 MB is
+0.87 ms (14 GB/s), and the layer's own prefetch hides most of the rest.
+Biggest remaining wins: (1) vectorize silu and weighted-sum (0.70 ms of
+scalar fp32 work, HVX can do ~10x), (2) fewer dequant ops per tile (the
+vlut4 path is ~1.07 ms for 384 tiles = 2.8 us/tile; each tile does 64
+vlut4 + 64 qf16 vmpy + 64 vmem stores per half, 128 of each).
+
+### fp8-scale compressed tile (10,240 B)
+
+Tile = 8192 B weights (same vlut4 layout) + 2048 B fp8 E4M3 scales, one byte
+per (row, g block): index inside tile `8192 + h*1024 + g*32 + n`.
+Per matrix 32 tiles = 327,680 B; per expert 983,040 B; 8 experts = 7,864,320 B
+(vs 12,582,912). Packed by `tf_hmx_pack_moe_layer_q2f8` / `pack_q2f8_into`.
+DSP decode is fully vectorized (`hvx_fp8_decode_64uh`): 64 scales at a time
+with HVX arithmetic (e=(c>>3)&15, m=c&7, sign=(c&128)<<8; e>0 -> sign|((e+8)<<10)|(m<<7);
+e=0 -> fp16(m)*2^-9 with sign), then duplicated per k-pair with
+`vshuff(s,s,-2)`. Verified bit-exact vs the host `tf_fp8_e4m3_to_fp16` for all
+256 byte values. A scalar 256-entry LUT gather was tried first: 12.5 ms for
+all tiles (DDR latency per lookup) vs 1.15 ms vectorized.
+
+Measured (mode 1 = fp8 tiles):
+- 2.52-2.85 ms/layer (vs 2.59-2.87 for mode 0) — no faster: the blob is 37%
+  smaller (raw read 0.59 vs 0.87 ms) but the fp8 decode adds ~0.07 ms to the
+  tile body (1.39 vs 1.35 ms) so the two cancel.
+- accuracy identical to mode 0: max rel 4.08e-3, rel RMS 2.17e-3 (PASS).
+
+IDL: method 6 `moe_bench` (microbench), method 7 `moe_layer_x`
+(mode 0/1 + optional PROF out). `moe_layer_q2s` (method 5) is unchanged and
+still calls the same code with mode 0.

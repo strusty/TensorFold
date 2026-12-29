@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 size_t tf_hmx_q4_bytes(uint32_t n_out, uint32_t k_in) {
     if ((n_out & 63u) != 0 || (k_in % 512u) != 0) return 0;
@@ -17,6 +18,12 @@ size_t tf_hmx_q2_bytes(uint32_t n_out, uint32_t k_in) {
 size_t tf_hmx_q2s_bytes(uint32_t n_out, uint32_t k_in) {
     if ((n_out & 63u) != 0 || (k_in % 512u) != 0) return 0;
     return (size_t)(n_out / 64u) * (size_t)(k_in / 512u) * 16384u;
+}
+
+/* fp8-scale compressed tile: 8192 B weights + 2048 B fp8 E4M3 scales. */
+size_t tf_hmx_q2f8_bytes(uint32_t n_out, uint32_t k_in) {
+    if ((n_out & 63u) != 0 || (k_in % 512u) != 0) return 0;
+    return (size_t)(n_out / 64u) * (size_t)(k_in / 512u) * 10240u;
 }
 
 static inline uint16_t tf_fp8_e4m3_to_fp16(uint8_t c) {
@@ -701,6 +708,212 @@ size_t tf_hmx_moe_layer_q2s_bytes(uint32_t K, uint32_t mi) {
     size_t d = tf_hmx_q2s_bytes(K, mi);
     if (g == 0 || d == 0) return 0;
     return 8u * (2u * g + d);
+}
+
+/* Same, for the fp8-scale compressed (10240 B/tile) layout: 7,864,320 B at
+ * K=2048, mi=512. */
+size_t tf_hmx_moe_layer_q2f8_bytes(uint32_t K, uint32_t mi) {
+    if ((K & 63u) != 0 || (K % 512u) != 0 || (mi & 63u) != 0 || mi == 0) return 0;
+    size_t g = tf_hmx_q2f8_bytes(mi, K);
+    size_t d = tf_hmx_q2f8_bytes(K, mi);
+    if (g == 0 || d == 0) return 0;
+    return 8u * (2u * g + d);
+}
+
+/* Pack one matrix into fp8-scale tiles: 8192 B weights (vlut4 layout, same as
+ * pack_q2s_into) + 2048 B fp8 scales at h*1024 + g*32 + n. */
+static void pack_q2f8_into(uint8_t *dst_base, const uint8_t *w_q2, const uint8_t *s_fp8,
+                           uint32_t n_out, uint32_t k_in) {
+    uint32_t n_ntiles = n_out / 64u;
+    uint32_t n_ktiles = k_in / 512u;
+    size_t row_bytes = (size_t)k_in / 4u;
+    size_t s_row_bytes = (size_t)k_in / 16u;
+    uint8_t *out = dst_base;
+
+    for (uint32_t ni = 0; ni < n_ntiles; ni++) {
+        uint32_t n0 = ni * 64u;
+        for (uint32_t kti = 0; kti < n_ktiles; kti++) {
+            uint16_t *wt = (uint16_t *)out;
+            uint8_t *st = out + 8192u;
+            for (uint32_t h = 0; h < 2u; h++) {
+                for (uint32_t g = 0; g < 32u; g++) {
+                    size_t wbase = (size_t)h * 2048u + (size_t)g * 64u;
+                    for (uint32_t n = 0; n < 32u; n++) {
+                        uint32_t row = n0 + h * 32u + n;
+                        const uint8_t *wrow = w_q2 + (size_t)row * row_bytes
+                                            + (size_t)kti * 128u;
+                        st[(size_t)h * 1024u + (size_t)g * 32u + n] =
+                            s_fp8[(size_t)row * s_row_bytes + (size_t)kti * 32u + g];
+                        for (uint32_t kk = 0; kk < 2u; kk++) {
+                            uint16_t hw = 0;
+                            for (uint32_t kp = 0; kp < 8u; kp++) {
+                                uint32_t k = 16u * g + 2u * kp + kk;
+                                uint32_t byte = k >> 2;
+                                uint32_t sh = (k & 3u) * 2u;
+                                uint32_t code = (wrow[byte] >> sh) & 3u;
+                                hw |= (uint16_t)(code << (2u * kp));
+                            }
+                            wt[wbase + 2u * n + kk] = hw;
+                        }
+                    }
+                }
+            }
+            out += 10240u;
+        }
+    }
+}
+
+void *tf_hmx_pack_moe_layer_q2f8(const uint8_t *w_q2_8, const uint8_t *s_fp8_8,
+                                 uint32_t K, uint32_t mi) {
+    if (!g_ready || !p_rpcmem_alloc) return NULL;
+    size_t total = tf_hmx_moe_layer_q2f8_bytes(K, mi);
+    if (total == 0) return NULL;
+    uint8_t *dst_base = (uint8_t *)p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)total);
+    if (!dst_base) return NULL;
+
+    size_t w_gate = (size_t)mi * (K / 16u) * 4u;
+    size_t w_down = (size_t)K * (mi / 16u) * 4u;
+    size_t s_gate = (size_t)mi * (K / 16u);
+    size_t s_down = (size_t)K * (mi / 16u);
+    size_t g_pack = tf_hmx_q2f8_bytes(mi, K);
+    size_t d_pack = tf_hmx_q2f8_bytes(K, mi);
+
+    const uint8_t *wp = w_q2_8;
+    const uint8_t *sp = s_fp8_8;
+    uint8_t *out = dst_base;
+    for (uint32_t e = 0; e < 8u; e++) {
+        pack_q2f8_into(out, wp, sp, mi, K);
+        wp += w_gate; sp += s_gate; out += g_pack;
+        pack_q2f8_into(out, wp, sp, mi, K);
+        wp += w_gate; sp += s_gate; out += g_pack;
+        pack_q2f8_into(out, wp, sp, K, mi);
+        wp += w_down; sp += s_down; out += d_pack;
+    }
+    return dst_base;
+}
+
+/* Host-timed microbench through FastRPC. Returns ms/op (or <0 on error). */
+int tf_hmx_moe_bench(const void *B_rpcmem, uint32_t K, uint32_t mi,
+                     uint32_t op, uint32_t n_iter, double *ms_out) {
+    if (!B_rpcmem || !ms_out) return -1;
+    if (!g_ready) { if (tf_hmx_reconnect() != 0) return -1; }
+    size_t tiles_per_exp = 2u * (size_t)(mi / 64u) * (K / 512u)
+                         + (size_t)(K / 64u) * (mi / 512u);
+    size_t total_tiles = 8u * tiles_per_exp;
+    size_t b_bytes = total_tiles * ((op == 4 || op == 7 || op == 11 || op == 15 || op == 16) ? 10240u : 16384u);
+
+    static int g_bench_sum[1] __attribute__((aligned(128)));
+    g_bench_sum[0] = 0;
+    uint32_t primIn[6];
+    memset(primIn, 0, sizeof(primIn));
+    primIn[0] = (uint32_t)b_bytes;
+    primIn[1] = K;
+    primIn[2] = mi;
+    primIn[3] = op;
+    primIn[4] = n_iter;
+    primIn[5] = 1u;   /* OUT_SUM length */
+
+    remote_arg pra[3];
+    memset(pra, 0, sizeof(pra));
+    pra[0].buf.pv = primIn;
+    pra[0].buf.nLen = sizeof(primIn);
+    pra[1].buf.pv = (void *)B_rpcmem;
+    pra[1].buf.nLen = b_bytes;
+    pra[2].buf.pv = g_bench_sum;
+    pra[2].buf.nLen = 4u;
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 6, 2, 1, 0, 0), pra);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (rc != 0) {
+        fprintf(stderr, "VK_HMX_MOE_BENCH_ERR rc=0x%x op=%u\n", rc, op);
+        if (tf_hmx_reconnect() == 0) {
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 6, 2, 1, 0, 0), pra);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+        }
+        if (rc != 0) { g_ready = 0; return rc; }
+    }
+    double ms = ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6);
+    *ms_out = ms / (double)n_iter;
+    return 0;
+}
+
+/* mode 0 = 16384 B fp16-scale tiles, mode 1 = 10240 B fp8-scale tiles.
+ * prof_out (8 floats) filled when prof_out != NULL. */
+int tf_hmx_moe_layer_x(
+    const uint16_t *A_bf16,
+    const void *B_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint16_t *OUT_bf16,
+    uint32_t K,
+    uint32_t mi,
+    uint32_t mode,
+    int do_prof,
+    float *prof_out
+) {
+    if (!B_rpcmem || !gs || !weights || !OUT_bf16) return -1;
+    if (!g_ready) {
+        if (tf_hmx_reconnect() != 0) return -1;
+    }
+    if ((K % 512u) != 0 || (mi & 63u) != 0 || mi == 0) return -2;
+    size_t b_bytes = (mode == 1) ? tf_hmx_moe_layer_q2f8_bytes(K, mi)
+                          : tf_hmx_moe_layer_q2s_bytes(K, mi);
+    if (b_bytes == 0 || K > g_a_cap || K > g_c_cap) return -3;
+
+    for (uint32_t i = 0; i < K; i++) g_a_buf[i] = bf16_to_fp16(A_bf16[i]);
+
+    static float g_prof_buf[8] __attribute__((aligned(128)));
+    for (int i = 0; i < 8; i++) g_prof_buf[i] = 0.0f;
+
+    uint32_t primIn[10];
+    memset(primIn, 0, sizeof(primIn));
+    primIn[0] = K;
+    primIn[1] = (uint32_t)b_bytes;
+    primIn[2] = 24u;
+    primIn[3] = 8u;
+    primIn[4] = K;
+    primIn[5] = mi;
+    primIn[6] = mode;
+    primIn[7] = do_prof ? 1u : 0u;
+    primIn[8] = 8u;   /* PROF length */
+    primIn[9] = K;    /* OUT_fp16 length */
+
+    remote_arg pra[7];
+    memset(pra, 0, sizeof(pra));
+    pra[0].buf.pv = primIn;
+    pra[0].buf.nLen = sizeof(primIn);
+    pra[1].buf.pv = g_a_buf;
+    pra[1].buf.nLen = K * 2u;
+    pra[2].buf.pv = (void *)B_rpcmem;
+    pra[2].buf.nLen = b_bytes;
+    pra[3].buf.pv = (void *)gs;
+    pra[3].buf.nLen = 24u * 4u;
+    pra[4].buf.pv = (void *)weights;
+    pra[4].buf.nLen = 8u * 4u;
+    pra[5].buf.pv = g_prof_buf;
+    pra[5].buf.nLen = 8u * 4u;
+    pra[6].buf.pv = g_c_buf;
+    pra[6].buf.nLen = K * 2u;
+
+    int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 7, 5, 2, 0, 0), pra);
+    if (rc != 0) {
+        fprintf(stderr, "VK_HMX_MOE_X_INVOKE_ERR rc=0x%x - attempting FastRPC reconnect\n", rc);
+        if (tf_hmx_reconnect() == 0) {
+            rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 7, 5, 2, 0, 0), pra);
+        }
+        if (rc != 0) {
+            fprintf(stderr, "VK_HMX_MOE_X_INVOKE_FAIL_AFTER_RECONNECT rc=0x%x\n", rc);
+            g_ready = 0;
+            return rc;
+        }
+    }
+
+    if (prof_out) for (int i = 0; i < 8; i++) prof_out[i] = g_prof_buf[i];
+    for (uint32_t i = 0; i < K; i++) OUT_bf16[i] = fp16_to_bf16(g_c_buf[i]);
+    return 0;
 }
 
 void *tf_hmx_pack_moe_layer_q2s(const uint8_t *w_q2_8, const uint8_t *s_fp8_8, uint32_t K, uint32_t mi) {

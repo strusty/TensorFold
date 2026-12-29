@@ -32,6 +32,8 @@ int main(int argc, char **argv) {
     }
     uint32_t K = (uint32_t)atoi(argv[6]);
     uint32_t mi = (uint32_t)atoi(argv[7]);
+    uint32_t mode = (argc > 9) ? (uint32_t)atoi(argv[9]) : 0u;
+    int do_prof = (argc > 10) ? atoi(argv[10]) : 0;
 
     size_t wlen = 0, slen = 0, alen = 0, glen = 0, rlen = 0;
     uint8_t *w = (uint8_t *)slurp(argv[1], &wlen);
@@ -52,25 +54,43 @@ int main(int argc, char **argv) {
 
     if (tf_hmx_init() != 0) { fprintf(stderr, "tf_hmx_init failed\n"); return 4; }
 
-    size_t blob = tf_hmx_moe_layer_q2s_bytes(K, mi);
-    void *b = tf_hmx_pack_moe_layer_q2s(w, s, K, mi);
-    if (!b) { fprintf(stderr, "tf_hmx_pack_moe_layer_q2s failed\n"); return 5; }
-    fprintf(stderr, "packed moe blob: %zu bytes (expect %zu) K=%u mi=%u\n", blob, blob, K, mi);
+    size_t blob = (mode == 1) ? tf_hmx_moe_layer_q2f8_bytes(K, mi) : tf_hmx_moe_layer_q2s_bytes(K, mi);
+    void *b = (mode == 1) ? tf_hmx_pack_moe_layer_q2f8(w, s, K, mi) : tf_hmx_pack_moe_layer_q2s(w, s, K, mi);
+    if (!b) { fprintf(stderr, "pack moe layer failed (mode=%u)\n", mode); return 5; }
+    fprintf(stderr, "packed moe blob: %zu bytes K=%u mi=%u mode=%u\n", blob, K, mi, mode);
 
     uint16_t *out = (uint16_t *)calloc((size_t)K, 2);
     if (!out) return 6;
 
-    int rc = tf_hmx_moe_layer_bf16(a, b, gs, wt, out, K, mi);
-    fprintf(stderr, "tf_hmx_moe_layer_bf16 rc=%d\n", rc);
+    float prof[8];
+    int rc = tf_hmx_moe_layer_x(a, b, gs, wt, out, K, mi, mode, 0, NULL);
+    fprintf(stderr, "tf_hmx_moe_layer_x rc=%d\n", rc);
     if (rc != 0) return 7;
 
-    for (int it = 0; it < 5; it++) tf_hmx_moe_layer_bf16(a, b, gs, wt, out, K, mi);
+    for (int it = 0; it < 5; it++) tf_hmx_moe_layer_x(a, b, gs, wt, out, K, mi, mode, 0, NULL);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int it = 0; it < 50; it++) tf_hmx_moe_layer_bf16(a, b, gs, wt, out, K, mi);
+    for (int it = 0; it < 50; it++) tf_hmx_moe_layer_x(a, b, gs, wt, out, K, mi, mode, 0, NULL);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double ms = ((t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) * 1e-6) / 50.0;
-    fprintf(stderr, "Q2_MOE_LAYER_TIME K=%u mi=%u %.3f ms/layer\n", K, mi, ms);
+    fprintf(stderr, "Q2_MOE_LAYER_TIME K=%u mi=%u mode=%u %.3f ms/layer\n", K, mi, mode, ms);
+
+    if (do_prof) {
+        uint32_t ops[18] = {0,1,2,3,4,5,6,7,8,10,11,12,13,15,16,17,18,19};
+        double r[18];
+        for (int oi = 0; oi < 18; oi++) {
+            uint32_t op = ops[oi];
+            /* ops 0..3,5,6,8,12,13 read 16384-B tiles: only valid on mode 0 blob;
+             * ops 4,7,11,15,16 read 10240-B tiles: only valid on mode 1 blob. */
+            int is_f8op = (op == 4 || op == 7 || op == 11 || op == 15 || op == 16);
+            if ((mode == 1) != is_f8op) { r[oi] = 0.0; continue; }
+            double ms = 0.0;
+            int rcb = tf_hmx_moe_bench(b, K, mi, op, 10, &ms);
+            r[oi] = (rcb == 0) ? ms : -1.0;
+        }
+        fprintf(stderr, "Q2_MOE_LAYER_PROF raw_read=%.3f dequant=%.3f hmx=%.3f one_matrix=%.3f dequant_fp8=%.3f deq_pf=%.3f deq_hmx_pf=%.3f f8_deq_hmx_pf=%.3f tilebody=%.3f overhead=%.3f f8_tilebody=%.3f epilogue=%.3f final=%.3f f8_raw_read=%.3f f8_deq_pf=%.3f silu=%.3f wsum=%.3f packact=%.3f\n",
+                r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17]);
+    }
 
     FILE *fo = fopen(argv[8], "wb");
     if (!fo) { fprintf(stderr, "open out failed\n"); return 8; }
