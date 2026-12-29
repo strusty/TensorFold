@@ -26,6 +26,28 @@ Reference implementation: zig/kernels/vulkan/qwen4_qsa.comp, zig/src/families/qw
    - raise the 16,384 cap (vk_android_chat.zig line ~157: @min(4096, parsed)) and app budgets (EngineSetup.java MAX_CTX=4096)
 5. **KV memory**: 22 KB/token; fits to ~32k beside a 3 GB expert cache on the 12 GB phone; beyond → storage (phase 2).
 
+
+## Progress 12-29 (second attempt)
+
+Committed (branch freya/s26u-128k, HEAD after this note):
+- 1f743e971: qsa_idx_prep.comp compiled clean (glslc + spirv-val); added qsa_idx_pool.comp (per completed block:
+  mean of 4 raw index keys rounded bf16, RMSNorm x (1 + k_layernorm gamma), partial RoPE at block first position),
+  qsa_idx_score.comp (one workgroup per block, 4 heads, max(dot,0) sum / sqrt(128)), qsa_idx_select.comp
+  (4-byte radix select, one workgroup, top-512 ties earlier, position order, unfinished last block tokens appended).
+  Bindings: prep 4 (Iqk/QNorm/Iq/IK); pool 3 (IK/KNorm/POOL); score 3 (IQ/POOL/SC); select 2 (SC/IDS).
+  Push constants as written in each shader; select needs complete>512 (caller decides).
+- e43c5ff91: qsa_attn.comp + qsa_attn_mb.comp take binding 5 IDS[] (uint) and pc.sparse/pc.nids (attn: pc bytes 28;
+  mb: 40). sparse=0 keeps the exact dense code path.
+- 2bfd8e545: vk_engine.zig: b_qsa_ids (2052*4) bound at slot 5 on all 6 attn set creations; PcQsaAttn/PcQsaAttnMb gained
+  sparse/nids (default 0); spv() binding/pc counts updated (6,28)/(6,40). Builds; phone A/B vs base 6ace8210b:
+  short 3e59ac5d86f4a2d2, essay 48206c7949a57d14, p550 6e313fb24b7f6716 — identical for both builds, same hits/misses.
+
+## Remaining
+- indexer tensor loading in vk_engine.zig (33 tensors; 640-row proj per site per token: decode, m2, mb, HMX prefill)
+- per-site raw index key buffer (only unfinished block) + pooled keys [max_ctx/4 * 128] per site
+- dispatch prep -> pool -> score -> select when complete blocks > 512, else dense
+- snapshots/prefix reuse of index keys/pools; MAX_CTX raise (stepped_ids 4096, vk_android_chat cap 4096, app budgets)
+
 ## Notes from the first attempt (failed to reasoning-budget truncation, not to a technical block)
 
 - Design was declared clear at 23:36 after reading the engine wiring points: MTP sets creation, LayerSets fields, host tooling (lavapipe) exists but no host test harness path was confirmed.
