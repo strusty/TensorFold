@@ -3358,6 +3358,14 @@ const PICKS_STRIDE_B: usize = 256;
 /// Set to 2 or 3 to opt into multi-token stepMulti experiments.
 /// TF_VK_QSA_IDX=1: dispatch the 640-row indexer projection per attention site (decode path). Default off:
 /// the dense path is unchanged (projection output goes to its own buffer).
+pub fn envQsaTop() u32 {
+    if (std.c.getenv("TF_VK_QSA_TOP")) |ep| {
+        const v = std.fmt.parseInt(u32, std.mem.span(ep), 10) catch 512;
+        return @max(@as(u32, 1), @min(v, 512));
+    }
+    return 512;
+}
+
 pub fn envQsaIdx() bool {
     const ep = std.c.getenv("TF_VK_QSA_IDX") orelse return false;
     const s = std.mem.span(ep);
@@ -3638,9 +3646,12 @@ pub const VkQwen4Engine = struct {
 
     has_mtp: bool = false,
     qsa_idx: bool = false,
+    qsa_top: u32 = 512,
     b_qsa_iqk: VkBuf = undefined,
     b_qsa_iq: VkBuf = undefined,
     b_qsa_ids: VkBuf = undefined,
+    b_qsa_ids_site: VkBuf = undefined,
+    b_qsa_sc_site: VkBuf = undefined,
     b_qsa_sc: VkBuf = undefined,
     s_qsa_idx_prep: i32 = -1,
     s_qsa_idx_pool: i32 = -1,
@@ -4031,6 +4042,8 @@ pub const VkQwen4Engine = struct {
         const ple_weight_scale: f32 = @bitCast(std.mem.readInt(u32, ple_scale_raw[0..4], .little));
 
         var layers: [40]LayerSets = undefined;
+        var first_ids: ?VkBuf = null;
+        var first_sc: ?VkBuf = null;
         var nb: [200]u8 = undefined;
         for (0..mc.layers) |L| {
             const is_lin = mc.kinds[L] == .linear_attention;
@@ -4173,6 +4186,8 @@ pub const VkQwen4Engine = struct {
                     const b_sc = try VkBuf.alloc(vk, ((MAX_CTX + 3) / 4 + 1) * 4); // this site block scores
                     ls.b_qsa_ids_id = b_ids.id;
                     ls.b_qsa_sc_id = b_sc.id;
+                    if (first_ids == null) first_ids = b_ids;
+                    if (first_sc == null) first_sc = b_sc;
                     ls.s_qsa_idx_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_PREP, &[_]i32{ b_qsa_iqk.id, iqn.id, b_qsa_iq.id, b_ik.id }, 4);
                     ls.s_qsa_idx_pool = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_POOL, &[_]i32{ b_ik.id, ikn.id, b_pool.id }, 3);
                     ls.s_qsa_idx_score = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SCORE, &[_]i32{ b_qsa_iq.id, b_pool.id, b_sc.id }, 3);
@@ -4811,6 +4826,7 @@ pub const VkQwen4Engine = struct {
             .log2_theta = log2_theta,
             .has_mtp = want_mtp,
             .qsa_idx = envQsaIdx(),
+            .qsa_top = envQsaTop(),
             .mtp_depth = mtp_depth,
             .mtp_adapt = envMtpAdapt(),
             .mtp_margin1 = envF32("TF_VK_MTP_M1", 0.6),
@@ -4837,6 +4853,8 @@ pub const VkQwen4Engine = struct {
             .b_ple_tail = b_ple_tail,
             .b_logits = b_logits,
             .b_qsa_iqk = b_qsa_iqk,
+            .b_qsa_ids_site = first_ids orelse b_qsa_ids,
+            .b_qsa_sc_site = first_sc orelse b_qsa_ids,
             .b_qsa_ids = b_qsa_ids,
             .b_qsa_sc = b_qsa_sc,
             .b_qsa_iq = b_qsa_iq,
@@ -5237,15 +5255,15 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_IDX_POOL, ls.s_qsa_idx_pool, &pc_pl, @sizeOf(PcQsaIdxPool), 1, 1, 1);
                     c.tf_vk_l0_barrier(vk);
                 }
-                if (complete > 512) {
+                if (complete > eng.qsa_top) {
                     const pc_sc: PcQsaIdxScore = .{ .block0 = 0, .complete = complete };
                     c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_IDX_SCORE, ls.s_qsa_idx_score, &pc_sc, @sizeOf(PcQsaIdxScore), complete, 1, 1);
                     c.tf_vk_l0_barrier(vk);
-                    const pc_sel: PcQsaIdxSelect = .{ .complete = complete, .ntok = ntok, .top = 512, .ratio = 4 };
+                    const pc_sel: PcQsaIdxSelect = .{ .complete = complete, .ntok = ntok, .top = eng.qsa_top, .ratio = 4 };
                     c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_IDX_SELECT, ls.s_qsa_idx_select, &pc_sel, @sizeOf(PcQsaIdxSelect), 1, 1, 1);
                     c.tf_vk_l0_barrier(vk);
                     qa_sparse = 1;
-                    qa_nids = 2048 + (ntok - complete * 4);
+                    qa_nids = eng.qsa_top * 4 + (ntok - complete * 4);
                 }
             }
             const pc_qp: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.pos, .eps = eng.mc.eps, .log2base = eng.log2_theta };
@@ -5462,6 +5480,39 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
     }
 
+    fn qsaSelDbg(eng: *VkQwen4Engine) void {
+        if (!eng.qsa_idx or eng.b_qsa_ids_site.len == 0) return;
+        if (std.c.getenv("TF_VK_QSA_IDX_DBG") == null) return;
+        const p = eng.pos - 1;
+        const ntok = p + 1;
+        const complete = ntok / 4;
+        if (complete <= eng.qsa_top) return;
+        const nids = eng.qsa_top * 4 + (ntok - complete * 4);
+        const ids = eng.b_qsa_ids_site.asU32();
+        var sorted = true;
+        var i: u32 = 1;
+        while (i < nids) : (i += 1) {
+            if (ids[i] <= ids[i - 1]) { sorted = false; break; }
+        }
+        std.debug.print("VK_QSA_SEL pos={d} complete={d} nids={d} sorted={d} ids={any} tail={any}\n", .{ p, complete, nids, @intFromBool(sorted), ids[0..@min(nids, 8)], ids[nids -| 4..nids] });
+        if (std.c.getenv("TF_VK_QSA_DUMP")) |dp| {
+            const fd = std.c.open(dp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd >= 0) {
+                defer _ = std.c.close(fd);
+                const sc = eng.b_qsa_sc_site.asF32();
+                var hdr: [12]u8 = undefined;
+                std.mem.writeInt(u32, hdr[0..4], complete, .little);
+                std.mem.writeInt(u32, hdr[4..8], nids, .little);
+                std.mem.writeInt(u32, hdr[8..12], eng.qsa_top, .little);
+                _ = std.c.write(fd, &hdr, hdr.len);
+                const scb = std.mem.sliceAsBytes(sc[0..complete]);
+                _ = std.c.write(fd, scb.ptr, scb.len);
+                const idb = std.mem.sliceAsBytes(ids[0..nids]);
+                _ = std.c.write(fd, idb.ptr, idb.len);
+            }
+        }
+    }
+
     pub fn step(eng: *VkQwen4Engine, tok: u32, want_logits: bool) !u32 {
         if (eng.has_mtp) {
             const res = try eng.stepPair(tok, tok, false, want_logits);
@@ -5564,21 +5615,7 @@ pub const VkQwen4Engine = struct {
         }
         eng.pos += 1;
 
-        if (eng.qsa_idx and eng.b_qsa_ids.len > 0 and std.c.getenv("TF_VK_QSA_IDX_DBG") != null) {
-            const p = eng.pos - 1;
-            const ntok = p + 1;
-            const complete = ntok / 4;
-            if (complete > 512) {
-                const nids = 2048 + (ntok - complete * 4);
-                const ids = eng.b_qsa_ids.asU32();
-                var sorted = true;
-                var i: u32 = 1;
-                while (i < nids) : (i += 1) {
-                    if (ids[i] <= ids[i - 1]) { sorted = false; break; }
-                }
-                std.debug.print("VK_QSA_SEL pos={d} complete={d} nids={d} sorted={d} ids={any} tail={any}\n", .{ p, complete, nids, @intFromBool(sorted), ids[0..@min(nids, 8)], ids[nids -| 4..nids] });
-            }
-        }
+        eng.qsaSelDbg();
         if (!want_logits) return 0;
         const am_out = eng.b_am_out.asU32();
         if (am_out[1] != 0) return error.NonfiniteLogit;
