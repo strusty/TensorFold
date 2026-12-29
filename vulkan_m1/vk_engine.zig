@@ -4871,7 +4871,7 @@ pub const VkQwen4Engine = struct {
             .spec_max = spec_max,
             .spec_margin = spec_margin,
             .hmx_prefill = want_hmx_prefill and (ck != null) and ck.?.hmx_on,
-            .hmx_shared = want_hmx_prefill and envHmxShared() and layers[0].hmx_sg != null,
+            .hmx_shared = want_hmx_prefill and envHmxShared() and blk_hs: { for (layers) |lsx| { if (lsx.hmx_sg == null or lsx.hmx_su == null or lsx.hmx_sd == null) break :blk_hs false; } break :blk_hs true; },
             .hmx_g = try a.alloc(u16, MI),
             .hmx_u = try a.alloc(u16, MI),
             .want_hmx_prefill = req_hmx_prefill,
