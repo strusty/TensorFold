@@ -277,3 +277,47 @@ vs new {248068,248069,10025,...}). So the comparison in vk_android_chat.zig line
 engine resets. Phone: reuse ON vs TF_VK_DISABLE_PREFIX_REUSE=1 gave the same logits_sha
 (turn1 9b1e249198f961e0, turn2 c813ba4b8f217aff) and prefix_reused=0 both times. No snapshot
 save/restore of IK/pools exists yet, and it is not being exercised by multi-turn chat today.
+
+## Progress 12-29 (ninth pass: 32k dense fits; sparse 32k not measured — phone paused)
+
+### Two blockers found and fixed on the way to 32k (both committed, build + pushed)
+
+1. `chat_cli` took the messages JSON as argv: a 32k prompt is 152 KB and the kernel refused it
+   (`Argument list too long`, E2BIG). `5e35ea34b` makes an argument starting with `@` name a file
+   to read the JSON from; `run128k.sh` is unchanged, `/data/local/tmp/tf128k/run128k_at.sh` passes
+   `@$p` (host copy: bench/run128k_at.sh, driver bench/run128k_case.sh).
+2. `vk_android_chat.zig` clamped TF_VK_MAX_CTX to 16384 and `stepped_ids` was `[16384]u32`, so
+   CTX=32768 was silently 16384 and 31,812 tokens gave PromptTooLong. `b86f9b7b1` raises the clamp
+   to 131072 and sizes stepped_ids for 128k (512 KB, host RAM).
+
+### 32k dense (p31900.json, 31,812 tok, CTX 32768, QSA_IDX unset) — FITS
+
+  log bench/results/scale128k-32k-dense.log
+  VK_ENGINE_READY max_ctx=32768 qsa_idx=0 cache_mb=3072 rss_mb=1599 swap_mb=130
+  load_ms=20610  prefill 1,167,539 ms = 27.25 t/s (31,810 chunked, 121,007 expert loads)
+  decode 51,871 ms = 2.45 t/s, mtp_acc 52/74, logits_sha 200fab3297885091
+  wall 1,320 s; thermal 0 -> 2 (skin 32.7 -> 42.2); free 5.57 GB -> 7.72 GB
+  Dense t/s by length: 86.2 (4.2k), 67.7 (7.8k), 49.8 (15.9k), 27.3 (31.8k) — the fall is the
+  expert cache thrash, not a cliff.
+  swap_mb=130 at open: 130 MB swapped, and it survived (no OOM) — 32k dense sits at the edge.
+
+### 32k sparse — NOT MEASURED
+
+  Started 23:00 UTC (QSA_IDX=1, CTX 32768): VK_ENGINE_READY qsa_idx=1 max_ctx=32768 rss 1608
+  swap 119, then killed at 23:25 UTC when Stuart paused phone benchmarking (bench/run128k_case.sh
+  now exits 3 with PHONE_PAUSED). No prefill_ms for sparse 32k. Thermal was 0 at start, 1 at kill.
+
+### 64k dense — NOT RUN
+
+  p63900.json (63,900 tok) is built and on the phone (/data/local/tmp/tf128k/p63900.json), never
+  launched. Expectation: 32k dense already swapped 130 MB; 64k doubles the KV to ~1.4 GB beside the
+  3 GB expert cache, so it will swap hard or OOM. Untested.
+
+### Crossover
+
+  Still unproven. Sparse was 2.2-3.0x slower from 4.2k to 15.9k (eighth pass) and at 32k the
+  selection is only 512 of 7,950 blocks (6.4%). What the 16k/32k dense numbers say is that dense
+  itself slows down (49.8 -> 27.3 t/s) as the 3 GB cache stops holding the working set, which is
+  the mechanism that could eventually let sparse win — but with sparse prefill at ~22 t/s flat
+  it needs dense to fall below ~22 t/s first, i.e. past 32k, probably at 48-64k. Measure sparse
+  32k and 64k dense when the phone is back.
