@@ -73,3 +73,38 @@ Commit 2f9cbc66f (HEAD): vk_engine.zig
 - qsa_idx_prep dispatch (decode/m2/mb) writing IK/IQ from b_qsa_iqk; then pool per completed block; score/select when
   completed blocks > 512; sparse=1 on qsa_attn; m2 (recordFrontM2) and mb (recordFrontMb) projection dispatches; HMX prefill path.
 - snapshots/prefix reuse of index keys/pools; MAX_CTX raise.
+
+## Progress 12-29 (fourth pass: indexer dispatch chain wired; host-verified; phone offline)
+
+HEAD after this note: see git log (commits ed76c159f .. ac79cdf99 + this note).
+- vk_engine.zig: pipes 66..69 VK_PIPE_QSA_IDX_{PREP,POOL,SCORE,SELECT} + spv embeds (4,28)/(3,16)/(3,8)/(2,16).
+- decode recordFront (after the 640-row projection, gated TF_VK_QSA_IDX and site has s_qsa_idx_prep):
+  idx_prep(pos) every token -> IK ring[4x128] + IQ[4x128]; idx_pool(block0=complete-1) when pos%4==3;
+  when complete = (pos+1)/4 > qsa_top (512): idx_score(block0=0, complete) + idx_select(complete, ntok, top, ratio=4)
+  -> pc.sparse=1, pc.nids = top*4 + (ntok - complete*4) on qsa_attn (decode only; m2/mb stay dense).
+- per-site buffers: b_qsa_iq (4x128), b_qsa_ids (2052), b_qsa_sc (blocks) per indexed layer (shared ones were wrong:
+  each layer selects its own ids/queries). IK is a 4-token ring again (prep writes pos&3, pool reads 0..3).
+- TF_VK_QSA_TOP (default 512): threshold override for testing. TF_VK_QSA_IDX_DBG prints VK_QSA_SEL lines
+  (pos, complete, nids, sorted, first 8 ids, last 4 ids) from the first indexed site; TF_VK_QSA_DUMP=<file>
+  writes complete,nids,top + SC[complete] + IDS[nids]; TF_VK_QSA_DUMP_IQ=<file> writes IQ(1024B) + POOL(complete*256B).
+- select shader: tie handling fixed (blocks with k == cutk included up to `needed`, earlier blocks first).
+
+Verified on the HOST rig (lavapipe, x86_64, same sources/shaders, out128k build):
+- p550 (551 tok), gate off vs on: logits_sha 76fcc23b772f4392 both -> below threshold is bit-identical, sparse not taken.
+- TF_VK_QSA_TOP=64, p550: GPU SC vs CPU reference (IQ, POOL dumped from the same buffers): max abs err 1.3e-6;
+  selected blocks == CPU top-64 (ties earlier), ids ascending, tail tokens appended, nids = top*4 + tail.
+- p2200 (2138 tok, top=512, MTP=0): sparse path runs through prefill + decode, logits_sha 1ef597cc824bb6cb,
+  complete=534, nids=2049/2050, 512 blocks, sorted=1, tail [2136,2137] appended.
+
+NOT verified on the phone: phone dropped off the LAN at ~03:00 (192.168.1.221 unreachable, adb offline) and did not
+come back. Phone A/B (short/essay with gate on; p2200 gate on vs off, prefill ms) still to run:
+  cd /tmp && EXTRA="QSA_IDX=1" bash ab128k.sh tf128k short.json essay.json
+  EXTRA="QSA_IDX=1" bash ab128k2.sh tf128k p2200.json ; EXTRA="" bash ab128k2.sh tf128k p2200.json
+  (phone build in /vol1/tensorfold/freya-build128k, 04:21; push to /data/local/tmp/tf128k before running).
+Note: the pre-change baseline binary is at /data/local/tmp/tfbase (build from /tmp/qsa-base-build); p2200 dense
+there gives 026aef0215ee9628 with MTP=1 and prefill ~22-24 tok/s at chunk 1024, ~16-17 tok/s at chunk 512/256.
+Also seen: with TF_VK_PREFILL_CHUNK=1024 + MTP=1 the old build sometimes failed with VkSubmitFailed on p2200
+after the phone had been running a while (thermal?); chunk 512/256 always completed.
+
+Remaining: m2 (recordFrontM2) and mb (recordFrontMb) projections + indexer chain; HMX prefill path; snapshots/prefix
+reuse of index keys/pools; MAX_CTX raise (stepped_ids 4096, vk_android_chat cap 4096, app budgets).
