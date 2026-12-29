@@ -57,8 +57,11 @@ void main() {
         uint equal = needed;
         for (uint i = 0u; i < pc.complete; ++i) {
             uint k = key(SC[i]);
-            if (k == cutk && equal != 0u) --equal;
-            else if (k <= cutk) continue;
+            if (k < cutk) continue;
+            if (k == cutk) {
+                if (equal == 0u) continue;
+                --equal;
+            }
             for (uint j = 0u; j < pc.ratio; ++j) IDS[at++] = i * pc.ratio + j;
         }
         for (uint i = pc.complete * pc.ratio; i < pc.ntok; ++i) IDS[at++] = i;

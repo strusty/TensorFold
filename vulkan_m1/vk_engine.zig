@@ -4160,7 +4160,7 @@ pub const VkQwen4Engine = struct {
                     const iw = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj.weight", .{L}), 640, D, load_scratch, q4_mode);
                     const iqn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.indexer.q_layernorm.weight", .{L}), 128, centered, load_scratch);
                     const ikn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.indexer.k_layernorm.weight", .{L}), 128, centered, load_scratch);
-                    const b_ik = try VkBuf.alloc(vk, MAX_CTX * 128 * 2); // raw index keys [max_ctx * 128]
+                    const b_ik = try VkBuf.alloc(vk, 4 * 128 * 2); // raw index keys of the unfinished block (4 tokens x 128)
                     const b_pool = try VkBuf.alloc(vk, ((MAX_CTX + 3) / 4) * 128 * 2); // pooled index keys per completed block
                     @memset(b_ik.asU16(), 0);
                     @memset(b_pool.asU16(), 0);
@@ -4495,7 +4495,7 @@ pub const VkQwen4Engine = struct {
             const m_iw = try loadDenseChunked(vk, &r, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", 640, D, load_scratch, q4_mode);
             const m_iqn = try loadF32Vec(vk, &r, "mtp.layers.0.self_attn.indexer.q_layernorm.weight", 128, centered, load_scratch);
             const m_ikn = try loadF32Vec(vk, &r, "mtp.layers.0.self_attn.indexer.k_layernorm.weight", 128, centered, load_scratch);
-            const b_mtp_ik = try VkBuf.alloc(vk, MAX_CTX * 128 * 2);
+            const b_mtp_ik = try VkBuf.alloc(vk, 4 * 128 * 2);
             const b_mtp_pool = try VkBuf.alloc(vk, ((MAX_CTX + 3) / 4) * 128 * 2);
             @memset(b_mtp_ik.asU16(), 0);
             @memset(b_mtp_pool.asU16(), 0);

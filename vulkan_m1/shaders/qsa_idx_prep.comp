@@ -10,7 +10,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer IqkBuf { uint16_t P[]; };   // [n_tok * iqk_stride] (bf16)
 layout(set = 0, binding = 1) readonly buffer QNormBuf { float QN[]; };   // [128] (1 + gamma)
 layout(set = 0, binding = 2) writeonly buffer IqBuf { uint16_t IQ[]; };  // [4 * 128] per token
-layout(set = 0, binding = 3) writeonly buffer IkBuf { uint16_t IK[]; };  // [max_ctx * 128]
+layout(set = 0, binding = 3) writeonly buffer IkBuf { uint16_t IK[]; };  // [4 * 128] raw keys of the unfinished block
 
 layout(push_constant) uniform PC {
     uint pos;        // token position (rotary)
@@ -29,7 +29,7 @@ void main() {
     uint d = gl_LocalInvocationID.x;
     uint base = pc.iqk_off;
     // Key: raw copy of rows 512..639 (dims 0..127).
-    IK[pc.pos * 128u + d] = P[base + 512u + d];
+    IK[(pc.pos & 3u) * 128u + d] = P[base + 512u + d];
 
     uint hr = pc.rd >> 1u;
     uint i = d % hr;

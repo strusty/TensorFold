@@ -7,7 +7,7 @@
 // Dispatch: (nblocks, 1, 1) with 128 threads (1 thread per index dim d=0..127).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer IkBuf { uint16_t IK[]; };      // [max_ctx * 128] raw index keys
+layout(set = 0, binding = 0) readonly buffer IkBuf { uint16_t IK[]; };      // [4 * 128] raw index keys of the block just completed
 layout(set = 0, binding = 1) readonly buffer KNormBuf { float KN[]; };      // [128] (1 + k_layernorm gamma)
 layout(set = 0, binding = 2) writeonly buffer PoolBuf { uint16_t POOL[]; }; // [nblocks * 128]
 
@@ -27,7 +27,7 @@ void main() {
     uint first = block * 4u;
 
     float sum = 0.0;
-    for (uint i = 0u; i < 4u; ++i) sum += bf(IK[(first + i) * 128u + d]);
+    for (uint i = 0u; i < 4u; ++i) sum += bf(IK[i * 128u + d]);
     float x = cut(sum * 0.25);
 
     sh_ss[d] = x * x;
