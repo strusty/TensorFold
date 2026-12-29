@@ -5119,7 +5119,8 @@ pub const VkQwen4Engine = struct {
             c.tf_hmx_shutdown();
         }
         if (eng.hmx_shared) {
-            std.debug.print("VK_HMX_SHARED_STAT calls={d} total_ms={d} us_per_token={d}\n", .{ eng.hmx_shared_calls, eng.hmx_shared_ns / 1_000_000, if (eng.hmx_shared_calls > 0) eng.hmx_shared_ns / 1000 / eng.hmx_shared_calls else 0 });
+            const n_tok_hs = if (eng.mc.layers > 0) eng.hmx_shared_calls / eng.mc.layers else 0;
+            std.debug.print("VK_HMX_SHARED_STAT calls={d} tokens={d} total_ms={d} ms_per_token={d} us_per_layer={d}\n", .{ eng.hmx_shared_calls, n_tok_hs, eng.hmx_shared_ns / 1_000_000, if (n_tok_hs > 0) eng.hmx_shared_ns / 1_000_000 / n_tok_hs else 0, if (eng.hmx_shared_calls > 0) eng.hmx_shared_ns / 1000 / eng.hmx_shared_calls else 0 });
             eng.a.free(eng.hmx_g);
             eng.a.free(eng.hmx_u);
         }
