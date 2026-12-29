@@ -73,6 +73,7 @@ const c = struct {
     pub const VK_PIPE_MOE_GATE_UP_SILU_MB_P24: u32 = 63;
     pub const VK_PIPE_MOE_DOWN_MB_P1: u32 = 64;
     pub const VK_PIPE_MOE_DOWN_MB_P24: u32 = 65;
+    pub const VK_PIPE_GDN_FUSED: u32 = 66;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -197,6 +198,7 @@ const spv_head1b_scan align(4) = @embedFile("shaders/spv/head1b_scan.spv").*;
 const spv_head1b_rescore align(4) = @embedFile("shaders/spv/head1b_rescore.spv").*;
 const spv_head1b_argmax align(4) = @embedFile("shaders/spv/head1b_argmax.spv").*;
 const spv_q4_gemv_sn4_mb align(4) = @embedFile("shaders/spv/q4_gemv_sn4_mb.spv").*;
+const spv_gdn_q4_fused align(4) = @embedFile("shaders/spv/gdn_q4_fused.spv").*;
 
 // *_p: the same programs with the expert cache (and the output head) bound as arrays of parts, for phones whose
 // maxStorageBufferRange is too small for the usual two or four banks (Adreno 750: 128 MB).
@@ -2934,6 +2936,7 @@ const LayerSets = struct {
     s_attn_inj: i32 = -1,
     s_attn_up: i32 = -1,
     s_qkv: i32 = -1,
+    s_gdn_fused: i32 = -1,
     s_z: i32 = -1,
     s_b: i32 = -1,
     s_a: i32 = -1,
@@ -3081,6 +3084,7 @@ const MtpSets = struct {
 
 const PcWbNorm = extern struct { hidden: u32, streams: u32, do_wb: u32, round_hf: u32, eps: f32 };
 const PcQ8 = extern struct { n: u32, k: u32, out_off: u32, act: u32, streams: u32 };
+const PcGdnFused = extern struct { k: u32, total: u32, n_qkv: u32, n_z: u32, n_b: u32, act: u32, streams: u32 };
 const PcBf16 = extern struct { n: u32, k: u32, act: u32, streams: u32 };
 const PcUpMix = extern struct { hidden: u32, streams: u32, k: u32 };
 const PcGdnFront = extern struct { keys: u32, values: u32, conv_bf16: u32 };
@@ -3355,6 +3359,13 @@ pub fn envHmxPrefill() bool {
 /// moe_expert_m) inside chunked prefill instead of the GPU MB shaders. Requires HMX prefill.
 /// TF_VK_HMX_SHARED=1: run the dense shared expert (gate/up/silu/down, M=1) on the Hexagon CDSP
 /// (tf_hmx_gemm_q4_bf16) during decode instead of the GPU SHARED_GUA_Q4 + shared-down Q4_GEMV_SN.
+/// TF_VK_GDN_FUSED=0: keep the four separate Q4_GEMV dispatches for GDN q/z/b/a (A/B switch).
+pub fn envGdnFused() bool {
+    const ep = std.c.getenv("TF_VK_GDN_FUSED") orelse return true;
+    const s = std.mem.span(ep);
+    return !std.mem.eql(u8, s, "0");
+}
+
 pub fn envHmxShared() bool {
     const ep = std.c.getenv("TF_VK_HMX_SHARED") orelse return false;
     const s = std.mem.span(ep);
@@ -3857,6 +3868,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_moe_gate_up_silu_q2_mb_4b_p24, 11, 36),
             spv(&spv_moe_q2_down_mb_4b_p1, 10, 36),
             spv(&spv_moe_q2_down_mb_4b_p24, 10, 36),
+            spv(&spv_gdn_q4_fused, 14, 28),
         };
         const vk = (if (!use_parts) c.tf_vk_l0_open(&pipes, pipes.len) else blk: {
             pipes[c.VK_PIPE_MOE_NVFP4] = if (exp_bits == 2) spv(&spv_moe_q2_p, 8, 36) else if (exp_bits == 3) spv(&spv_moe_q3_p, 8, 36) else spv(&spv_moe_nvfp4_p, 8, 36);
@@ -4102,6 +4114,7 @@ pub const VkQwen4Engine = struct {
                 ls.s_z = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wz.w.id, wz.s.id, wz.b.id, b_gdn_in.id }, 5);
                 ls.s_b = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wb.w.id, wb.s.id, wb.b.id, b_gdn_in.id }, 5);
                 ls.s_a = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wa.w.id, wa.s.id, wa.b.id, b_gdn_in.id }, 5);
+                if (q4_mode and envGdnFused()) ls.s_gdn_fused = c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_FUSED, &[_]i32{ b_mixed.id, wqkv.w.id, wqkv.s.id, wqkv.b.id, wz.w.id, wz.s.id, wz.b.id, wb.w.id, wb.s.id, wb.b.id, wa.w.id, wa.s.id, wa.b.id, b_gdn_in.id }, 14);
                 ls.s_gdn_front = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_GDN_FRONT_M2 else c.VK_PIPE_GDN_FRONT, &[_]i32{ b_gdn_in.id, b_conv.id, cw.id, b_gdn_front.id }, 4);
                 ls.s_gdn_recur = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_GDN_RECUR_M2 else c.VK_PIPE_GDN_RECUR, &[_]i32{ b_gdn_in.id, b_gdn_front.id, b_state.id, alog.id, dt.id, gnorm.id, b_gdn_out.id }, 7);
                 ls.s_wout = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_gdn_out.id, wout.w.id, wout.s.id, wout.b.id, b_branch.id }, 5);
@@ -5176,14 +5189,20 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch(vk, eng.p_hc_up, ls.s_attn_up, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
 
         if (ls.is_linear) {
-            const pc_qkv: PcQ8 = .{ .n = eng.CH, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_qkv, &pc_qkv, @sizeOf(PcQ8), (eng.CH + 15) / 16, 1, 1);
-            const pc_z: PcQ8 = .{ .n = eng.VW, .k = eng.D, .out_off = eng.CH, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_z, &pc_z, @sizeOf(PcQ8), (eng.VW + 15) / 16, 1, 1);
-            const pc_b: PcQ8 = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_b, &pc_b, @sizeOf(PcQ8), (eng.VH + 15) / 16, 1, 1);
-            const pc_a: PcQ8 = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_a, &pc_a, @sizeOf(PcQ8), (eng.VH + 15) / 16, 1, 1);
+            if (ls.s_gdn_fused >= 0) {
+                // One fused dispatch for q/z/b/a (same math, same output ranges as the four Q4_GEMVs).
+                const pc_gfz: PcGdnFused = .{ .k = eng.D, .total = eng.CH + eng.VW + 2 * eng.VH, .n_qkv = eng.CH, .n_z = eng.VW, .n_b = eng.VH, .act = 0, .streams = eng.S };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_GDN_FUSED, ls.s_gdn_fused, &pc_gfz, @sizeOf(PcGdnFused), (eng.CH + eng.VW + 2 * eng.VH + 15) / 16, 1, 1);
+            } else {
+                const pc_qkv: PcQ8 = .{ .n = eng.CH, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
+                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_qkv, &pc_qkv, @sizeOf(PcQ8), (eng.CH + 15) / 16, 1, 1);
+                const pc_z: PcQ8 = .{ .n = eng.VW, .k = eng.D, .out_off = eng.CH, .act = 0, .streams = eng.S };
+                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_z, &pc_z, @sizeOf(PcQ8), (eng.VW + 15) / 16, 1, 1);
+                const pc_b: PcQ8 = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S };
+                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_b, &pc_b, @sizeOf(PcQ8), (eng.VH + 15) / 16, 1, 1);
+                const pc_a: PcQ8 = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S };
+                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_a, &pc_a, @sizeOf(PcQ8), (eng.VH + 15) / 16, 1, 1);
+            }
             c.tf_vk_l0_barrier(vk);
             const pc_gf: PcGdnFront = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16) };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT, ls.s_gdn_front, &pc_gf, @sizeOf(PcGdnFront), eng.CH / 128, 1, 1);
