@@ -102,6 +102,36 @@ End-to-end on the phone (essay, 32 tok, MTP=0, 6 runs): decode_ms off 2884/2909/
 here. logits_sha is identical in every run: 7505188e2b9a97d4 (32 tok) and
 22f9e48a2e0d53ea (64 tok), so the fused math is bit-exact.
 
+## HC norm + inject fusion (2026-12-29, TF_VK_HC_FUSED, default on; =0 for the old two dispatches)
+
+What changed: `shaders/hc_norm_inj.comp` + `VK_PIPE_HC_NORM_INJ` (67) in vk_engine.zig/vk_layer0.h.
+One dispatch (1 WG, 256 threads) per HC site replaces `HC_WB_NORM` (hc_wb_norm.comp, 1 WG 256 thr,
+16 block barriers) followed by `BF16_GEMV` act_mode=2 (bf16_gemv.comp, S WGs of 32 thr). That is
+2 dispatches -> 1 for attn and mlp in every layer: 78 -> 39 dispatches/token (the norm/inject pair).
+The same workgroup does the norm for all S streams, then one warp per output column runs the
+bf16_gemv loop (same k0/k1 pair, same xor_reduce32, 4x unrolled loads, same accumulation order
+g=0..G-1, same act), reading b_normed from shared -> bit-identical b_normed and b_inj.
+M=1 path only (hc_fused requires !want_mtp, S<=8, D%256==0); MTP/M2 paths keep the old pipes.
+
+Ops dump attribution (essay, 32 tok, MTP=0, last 31 decode tokens, GPU ms/token):
+
+| group | off | on | delta |
+|---|---|---|---|
+| HC norm (0:1) | 3.02 | (in fused) | |
+| HC inject (2:4) | 6.03 | (in fused) | |
+| fused norm+inject (67:1) | - | 4.97 | |
+| norm+inject total | 9.05 | 4.97 | -4.08 ms/tok (-45%) |
+| total decode GPU | 47.75 | 45.06 | -2.69 ms/tok |
+
+Per dispatch: norm 38.0 us + inject-in-group 74.0 us -> fused 63.8 us (p10 57.6, p90 65.6).
+The off dump 74 us pipe-2 group also carries attn_down/mlp_down (barrier-group label), so the
+fused build shows the down GEMV as its own 30:64 group at 25.0 us; the -2.69 ms/tok total is the
+honest number. Bit-exact: logits_sha 7505188e2b9a97d4 (32 tok) and 22f9e48a2e0d53ea (64 tok) with
+TF_VK_HC_FUSED=0 and default on.
+
+Tried and rejected: one warp per stream for the norm (shuffle-only reduction, no barriers) ->
+88.9 us, worse than the 256-thread version; the inject's 4x unrolled load loop is kept.
+
 ## Next targets (GPU ms/token, MTP=0, 32-tok ops dump, off-build)
 
 - shared expert gate/up (35:64, 7.09) + shared down inside 30:512 (~3 ms of 6.48)
