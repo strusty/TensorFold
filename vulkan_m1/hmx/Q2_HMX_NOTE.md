@@ -379,3 +379,42 @@ Remaining:
   only pays off when the cache holds most of the 256 experts (3072 MB cache
   = 3276 slots, 1.57 MB x 256 x 40 layers = 16 GB, so a layer's 256 experts
   do fit, but packing them per chunk is the cost).
+
+## Steps 2+3: pack once per cache slot + fp16 in/out (commits fcb243531, d25ab9806)
+
+Status: implemented, builds clean (freya-build08 11:16), host p550 gate off is
+bit-identical to the pre-change build (logits_sha b022552d0bc121f9 both).
+**Phone re-measurement pending** (phone off the LAN since ~10:45 EST).
+
+Step 2 — pack once per cache slot (vk_engine.zig):
+- ChunkPrefill gains hmx_moe_slot_blob[full_slots] (rpcmem pointer per cache
+  slot), hmx_moe_slot_key[full_slots] (the slot's slot_key when it was packed)
+  and hmx_moe_slot_use[full_slots] (LRU tick).
+- In the TF_VK_HMX_MOE loop: if slot_blob[sl] is non-null and
+  slot_key_at_pack[sl] == ec.slot_key[sl] the blob is reused (no pack). If the
+  slot was reloaded with another expert the stale blob is freed and repacked.
+- New slots are packed lazily on first use into a fresh 1,572,864 B rpcmem blob.
+- Cap: TF_VK_HMX_MOE_PACK_MAX (default 512 slots). At the cap the least
+  recently used packed slot is freed (LRU) and repacked on demand. 512 slots =
+  768 MB of rpcmem; 0 disables the cache (old per-chunk pack). All blobs are
+  freed at VkQwen4Engine.deinit.
+- VK_HMX_MOE_CHUNK/VK_HMX_MOE_STAT now also print packs=, slots= (live packed
+  slots), evicts=.
+
+Step 3 — fp16 in/out (no host bf16<->fp16 pass, no VkBuf staging):
+- vk_hmx_bridge.c: new tf_hmx_moe_expert_m_inplace(B, gs, weights, K, mi, M, mode)
+  invokes method 9 on the bridge's persistent rpcmem buffers; the caller fills
+  tf_hmx_moe_a_ptr() (fp16) and reads tf_hmx_moe_o_ptr() (fp16).
+  tf_hmx_moe_expert_m (bf16 in/out) kept unchanged for other callers.
+- vk_engine.zig: the gather loop converts bf16->fp16 (saturating at +-65504)
+  straight from b_moe_x_mb into the DSP input buffer, and the scatter converts
+  the DSP fp16 output to bf16 straight into b_moe_ys_mb. This removes the
+  bf16->fp16 pass over the staged rows, the fp16->bf16 pass over the output and
+  the two VkBuf copies. bf16ToF16Row/f16ToBf16Row are 8-wide vector loops,
+  checked against the scalar bridge conversions on 20.6 M random values (0
+  mismatches).
+- No DSP/IDL change: the skel is unchanged.
+
+Memory: 1.57 MB per packed slot; default cap 512 = 768 MB (rpcmem/ION).
+Pack cost per blob is the same (~0.55-0.94 ms), so the p2200 saving is roughly
+(min(distinct slots used, 512+evictions) x 0.6 ms) vs the old ~22,448 packs.
