@@ -168,6 +168,25 @@ int tf_hmx_moe_layer_x(
     float *prof_out
 );
 
+/* M-batched fused MoE layer (prefill), M <= 128. A_bf16 is M x K row-major,
+ * OUT_bf16 M x K, weights M x 8 (per-token router weights). mode 0 = fp16
+ * scale tiles, 1 = fp8 tiles, 2 = fp16 scale tiles with the vec2 dequant.
+ * prof_out (8 floats, may be NULL): pack_a, gate, up, silu, pack_act, down,
+ * final, total ms. Returns 0 on success. */
+int tf_hmx_moe_layer_m(
+    const uint16_t *A_bf16,
+    const void *B_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint16_t *OUT_bf16,
+    uint32_t K,
+    uint32_t mi,
+    uint32_t M,
+    uint32_t mode,
+    int do_prof,
+    float *prof_out
+);
+
 #ifdef __cplusplus
 }
 #endif

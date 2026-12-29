@@ -1005,4 +1005,89 @@ int tf_hmx_moe_layer_bf16(
     return 0;
 }
 
+/* M-batched fused MoE layer (prefill). A_bf16 is M x K row-major, OUT_bf16 is
+ * M x K, weights is M x 8 (per-token router weights, row-major). mode 0/1/2 as
+ * in moe_layer_m (2 = fp16-scale tiles with the vec2 dequant).
+ * prof_out (8 floats, may be NULL): pack_a, gate, up, silu, pack_act, down,
+ * final, total ms (summed over internal 128-row chunks). */
+int tf_hmx_moe_layer_m(
+    const uint16_t *A_bf16,
+    const void *B_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint16_t *OUT_bf16,
+    uint32_t K,
+    uint32_t mi,
+    uint32_t M,
+    uint32_t mode,
+    int do_prof,
+    float *prof_out
+) {
+    if (!B_rpcmem || !gs || !weights || !OUT_bf16 || M == 0) return -1;
+    if (!g_ready) {
+        if (tf_hmx_reconnect() != 0) return -1;
+    }
+    if ((K % 512u) != 0 || (mi & 63u) != 0 || mi == 0 || M > 128u) return -2;
+    size_t b_bytes = (mode == 1) ? tf_hmx_moe_layer_q2f8_bytes(K, mi)
+                          : tf_hmx_moe_layer_q2s_bytes(K, mi);
+    if (b_bytes == 0 || M * K > g_a_cap || M * K > g_c_cap) return -3;
+
+    for (uint32_t r = 0; r < M; r++)
+        convert_bf16_to_fp16_row(g_a_buf + (size_t)r * K, A_bf16 + (size_t)r * K, K);
+
+    static float g_prof_buf[8] __attribute__((aligned(128)));
+    for (int i = 0; i < 8; i++) g_prof_buf[i] = 0.0f;
+
+    uint32_t primIn[12];
+    memset(primIn, 0, sizeof(primIn));
+    primIn[0] = M * K;            /* A_fp16 length */
+    primIn[1] = (uint32_t)b_bytes;
+    primIn[2] = 24u;              /* gs length */
+    primIn[3] = M * 8u;           /* weights length */
+    primIn[4] = K;
+    primIn[5] = mi;
+    primIn[6] = M;
+    primIn[7] = mode;
+    primIn[8] = do_prof ? 1u : 0u;
+    primIn[9] = 8u;               /* PROF length */
+    primIn[10] = M * K;           /* OUT_fp16 length */
+
+    remote_arg pra[8];
+    memset(pra, 0, sizeof(pra));
+    pra[0].buf.pv = primIn;
+    pra[0].buf.nLen = sizeof(primIn);
+    pra[1].buf.pv = g_a_buf;
+    pra[1].buf.nLen = M * K * 2u;
+    pra[2].buf.pv = (void *)B_rpcmem;
+    pra[2].buf.nLen = b_bytes;
+    pra[3].buf.pv = (void *)gs;
+    pra[3].buf.nLen = 24u * 4u;
+    pra[4].buf.pv = (void *)weights;
+    pra[4].buf.nLen = M * 8u * 4u;
+    pra[5].buf.pv = g_prof_buf;
+    pra[5].buf.nLen = 8u * 4u;
+    pra[6].buf.pv = g_c_buf;
+    pra[6].buf.nLen = M * K * 2u;
+    /* pra[7] unused: moe_layer_m has 6 in buffers + 1 primIn + 2 rout = the
+     * skeleton packs 7 input args and 2 output args, see IDL. */
+
+    int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 8, 5, 2, 0, 0), pra);
+    if (rc != 0) {
+        fprintf(stderr, "VK_HMX_MOE_M_INVOKE_ERR rc=0x%x - attempting FastRPC reconnect\n", rc);
+        if (tf_hmx_reconnect() == 0) {
+            rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 8, 5, 2, 0, 0), pra);
+        }
+        if (rc != 0) {
+            fprintf(stderr, "VK_HMX_MOE_M_INVOKE_FAIL_AFTER_RECONNECT rc=0x%x\n", rc);
+            g_ready = 0;
+            return rc;
+        }
+    }
+
+    if (prof_out) for (int i = 0; i < 8; i++) prof_out[i] = g_prof_buf[i];
+    for (uint32_t r = 0; r < M; r++)
+        convert_fp16_to_bf16_row(OUT_bf16 + (size_t)r * K, g_c_buf + (size_t)r * K, K);
+    return 0;
+}
+
 #endif

@@ -120,6 +120,29 @@ interface hmx_prefill {
         rout sequence<float> PROF,
         rout sequence<unsigned short> OUT_fp16
     );
+
+    /*
+     * M-batched variant of the fused MoE layer (prefill): A is M x K, OUT is
+     * M x K, weights is M x 8 (per-token router weights). Same blob layout as
+     * moe_layer_x (mode 0 = 16384 B tiles, mode 1 = 10240 B fp8 tiles).
+     * Internally chunked in blocks of up to 128 rows so one weight pass per
+     * chunk serves every token in it. M <= 128 is a single pass.
+     * PROF (8 floats, when do_prof): pack_a_ms, gate_ms, up_ms, silu_ms,
+     * pack_act_ms, down_ms, final_ms, total_ms (sum over chunks).
+     */
+    AEEResult moe_layer_m(
+        in sequence<unsigned short> A_fp16,
+        in sequence<octet> B_q2s,
+        in sequence<float> gs,
+        in sequence<float> weights,
+        in long K,
+        in long mi,
+        in long M,
+        in long mode,
+        in long do_prof,
+        rout sequence<float> PROF,
+        rout sequence<unsigned short> OUT_fp16
+    );
 };
 
 #endif

@@ -76,20 +76,23 @@ int main(int argc, char **argv) {
     fprintf(stderr, "Q2_MOE_LAYER_TIME K=%u mi=%u mode=%u %.3f ms/layer\n", K, mi, mode, ms);
 
     if (do_prof) {
-        uint32_t ops[18] = {0,1,2,3,4,5,6,7,8,10,11,12,13,15,16,17,18,19};
-        double r[18];
-        for (int oi = 0; oi < 18; oi++) {
+        uint32_t ops[22] = {0,1,2,3,4,5,6,7,8,10,11,12,13,15,16,17,18,19,20,21,22,23};
+        double r[22];
+        for (int oi = 0; oi < 22; oi++) {
             uint32_t op = ops[oi];
             /* ops 0..3,5,6,8,12,13 read 16384-B tiles: only valid on mode 0 blob;
              * ops 4,7,11,15,16 read 10240-B tiles: only valid on mode 1 blob. */
             int is_f8op = (op == 4 || op == 7 || op == 11 || op == 15 || op == 16);
+            int is_v2op = (op == 20 || op == 21 || op == 22);
+            if (op == 23) { r[oi] = 0.0; continue; }
             if ((mode == 1) != is_f8op) { r[oi] = 0.0; continue; }
+            if (is_v2op && mode == 1) { r[oi] = 0.0; continue; }
             double ms = 0.0;
             int rcb = tf_hmx_moe_bench(b, K, mi, op, 10, &ms);
             r[oi] = (rcb == 0) ? ms : -1.0;
         }
-        fprintf(stderr, "Q2_MOE_LAYER_PROF raw_read=%.3f dequant=%.3f hmx=%.3f one_matrix=%.3f dequant_fp8=%.3f deq_pf=%.3f deq_hmx_pf=%.3f f8_deq_hmx_pf=%.3f tilebody=%.3f overhead=%.3f f8_tilebody=%.3f epilogue=%.3f final=%.3f f8_raw_read=%.3f f8_deq_pf=%.3f silu=%.3f wsum=%.3f packact=%.3f\n",
-                r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17]);
+        fprintf(stderr, "Q2_MOE_LAYER_PROF raw_read=%.3f dequant=%.3f hmx=%.3f one_matrix=%.3f dequant_fp8=%.3f deq_pf=%.3f deq_hmx_pf=%.3f f8_deq_hmx_pf=%.3f tilebody=%.3f overhead=%.3f f8_tilebody=%.3f epilogue=%.3f final=%.3f f8_raw_read=%.3f f8_deq_pf=%.3f silu=%.3f wsum=%.3f packact=%.3f deq2_pf=%.3f deq2_hmx_pf=%.3f deq2_nopf=%.3f\n",
+                r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17], r[18], r[19], r[20]);
     }
 
     FILE *fo = fopen(argv[8], "wb");
