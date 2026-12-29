@@ -2,7 +2,9 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 
-// QSA decode attention (pos < 2048 dense exact) + sigmoid output gate.
+// QSA decode attention (dense exact below 2052 tokens; sparse gathers K/V by an explicit token id list) + sigmoid gate.
+// pc.sparse == 0: tokens 0..ntok-1 dense (bit-identical to the dense kernel). pc.sparse == 1: ntok = nids and token
+// t is IDS[t] (ascending positions, at most 2052 entries).
 // With subgroups of 64 or more, the scores of BT = 64 KV tokens are computed between two barriers: 4 blocks of 64 lanes,
 // 16 tokens each, 4 at a time in a vec4. The softmax recurrence over those tokens then needs no barrier. The additions
 // keep the order of the shared-memory tree (128, 64, 32 .. 1), so the result is bit-identical to one token at a time.
@@ -14,22 +16,30 @@ layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };   // [NQ 
 layout(set = 0, binding = 2) readonly buffer KcBuf { uint16_t KC[]; };   // [max_ctx * NKV * HD]
 layout(set = 0, binding = 3) readonly buffer VcBuf { uint16_t VC[]; };   // [max_ctx * NKV * HD]
 layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; };// [NQ * HD]
+layout(set = 0, binding = 5) readonly buffer IdsBuf { uint IDS[]; };     // [nids] sparse token ids
 
 layout(push_constant) uniform PC {
     uint nq;    // 16
     uint nkv;   // 2
     uint hd;    // 256
-    uint ntok;  // pos + 1
+    uint ntok;  // pos + 1 (dense) / nids (sparse)
     float scale;// 1 / sqrt(256) = 0.0625
+    uint sparse;// 0 dense, 1 id list
+    uint nids;  // entries in IDS when sparse
 } pc;
 
 const uint BT = 64u;
 shared float sh_dot[256];
 
+uint kid(uint t) {
+    return (pc.sparse != 0u) ? IDS[t] : t;
+}
+
 void main() {
     uint d = gl_LocalInvocationID.x; // 0..255
     uint head = gl_WorkGroupID.x;    // 0..15
     uint kvh = head / (pc.nq / pc.nkv);
+    uint ntok = (pc.sparse != 0u) ? pc.nids : pc.ntok;
 
     float m = -3.402823466e38;
     float l = 0.0;
@@ -39,12 +49,12 @@ void main() {
         uint lane = d & 63u, block = d >> 6u;
         uint q0 = head * pc.hd + lane;
         float qa = bf(Q[q0]), qb = bf(Q[q0 + 64u]), qc = bf(Q[q0 + 128u]), qd = bf(Q[q0 + 192u]);
-        for (uint base = 0u; base < pc.ntok; base += BT) {
+        for (uint base = 0u; base < ntok; base += BT) {
             for (uint j = 0u; j < 4u; ++j) {
                 uint slot = block * 16u + j * 4u;
                 vec4 ka, kb, kc, kd;
                 for (uint i = 0u; i < 4u; ++i) {
-                    uint k0 = (min(base + slot + i, pc.ntok - 1u) * pc.nkv + kvh) * pc.hd + lane;
+                    uint k0 = (kid(min(base + slot + i, ntok - 1u)) * pc.nkv + kvh) * pc.hd + lane;
                     ka[i] = bf(KC[k0]); kb[i] = bf(KC[k0 + 64u]); kc[i] = bf(KC[k0 + 128u]); kd[i] = bf(KC[k0 + 192u]);
                 }
                 precise vec4 pa = qa * ka;
@@ -63,13 +73,13 @@ void main() {
                 if (lane < 4u) sh_dot[slot + lane] = v[lane];
             }
             barrier();
-            uint n = min(BT, pc.ntok - base);
+            uint n = min(BT, ntok - base);
             for (uint i = 0u; i < n; ++i) {
                 float score = sh_dot[i] * pc.scale;
                 float m_new = max(m, score);
                 float alpha = exp(m - m_new);
                 float p = exp(score - m_new);
-                acc = fma(acc, alpha, p * bf(VC[((base + i) * pc.nkv + kvh) * pc.hd + d]));
+                acc = fma(acc, alpha, p * bf(VC[(kid(base + i) * pc.nkv + kvh) * pc.hd + d]));
                 l = fma(l, alpha, p);
                 m = m_new;
             }
@@ -77,8 +87,8 @@ void main() {
         }
     } else {
         float qv = bf(Q[head * pc.hd + d]);
-        for (uint t = 0u; t < pc.ntok; ++t) {
-            uint kv_idx = (t * pc.nkv + kvh) * pc.hd + d;
+        for (uint t = 0u; t < ntok; ++t) {
+            uint kv_idx = (kid(t) * pc.nkv + kvh) * pc.hd + d;
             float kv = bf(KC[kv_idx]);
             sh_dot[d] = qv * kv;
             barrier();
