@@ -115,6 +115,9 @@ const c = struct {
     pub extern "c" fn tf_hmx_alloc_moe_expert_blob(K: u32, mi: u32) ?*anyopaque;
     pub extern "c" fn tf_hmx_pack_moe_expert_q2s_into(dst: ?*anyopaque, w_q2: [*]const u8, s_fp8: [*]const u8, K: u32, mi: u32) c_int;
     pub extern "c" fn tf_hmx_moe_expert_m(a_bf16: [*]const u16, b: ?*const anyopaque, gs: [*]const f32, weights: [*]const f32, out_bf16: [*]u16, K: u32, mi: u32, M: u32, mode: u32, do_prof: c_int, prof_out: ?[*]f32) c_int;
+    pub extern "c" fn tf_hmx_moe_expert_m_inplace(b: ?*const anyopaque, gs: [*]const f32, weights: [*]const f32, K: u32, mi: u32, M: u32, mode: u32) c_int;
+    pub extern "c" fn tf_hmx_moe_a_ptr() [*]u16;
+    pub extern "c" fn tf_hmx_moe_o_ptr() [*]u16;
 };
 
 const spv_hc_wb_norm align(4) = @embedFile("shaders/spv/hc_wb_norm.spv").*;
@@ -2916,6 +2919,49 @@ const ExpertCache = struct {
     }
 };
 
+/// bf16 row -> fp16 row (saturating at +-65504, same as the DSP conversion).
+fn bf16ToF16Row(dst: [*]u16, src: [*]const u16, n: usize) void {
+    const V = @Vector(8, u32);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const b: @Vector(8, u16) = src[i..][0..8].*;
+        const u: V = @as(V, b) << @as(@Vector(8, u5), @splat(16));
+        const f: @Vector(8, f32) = @bitCast(u);
+        const cf: @Vector(8, f32) = @max(@min(f, @as(@Vector(8, f32), @splat(65504.0))), @as(@Vector(8, f32), @splat(-65504.0)));
+        const h: @Vector(8, f16) = @floatCast(cf);
+        dst[i..][0..8].* = @bitCast(h);
+    }
+    while (i < n) : (i += 1) {
+        const u: u32 = @as(u32, src[i]) << 16;
+        const f: f32 = @bitCast(u);
+        const cf: f32 = @max(@min(f, 65504.0), -65504.0);
+        const h: f16 = @floatCast(cf);
+        dst[i] = @bitCast(h);
+    }
+}
+
+/// fp16 row -> bf16 row, round-to-nearest-even (matches convert_fp16_to_bf16_row in the bridge).
+fn f16ToBf16Row(dst: [*]u16, src: [*]const u16, n: usize) void {
+    const V = @Vector(8, u32);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const h: @Vector(8, f16) = @bitCast(src[i..][0..8].*);
+        const f: @Vector(8, f32) = @floatCast(h);
+        const u: V = @bitCast(f);
+        const lsb: V = (u >> @as(@Vector(8, u5), @splat(16))) & @as(V, @splat(1));
+        const r: V = u + @as(V, @splat(0x7FFF)) + lsb;
+        const o: @Vector(8, u16) = @truncate(r >> @as(@Vector(8, u5), @splat(16)));
+        dst[i..][0..8].* = o;
+    }
+    while (i < n) : (i += 1) {
+        const h: f16 = @bitCast(src[i]);
+        const f: f32 = @floatCast(h);
+        var u: u32 = @bitCast(f);
+        u += 0x7FFF + ((u >> 16) & 1);
+        dst[i] = @truncate(u >> 16);
+    }
+}
+
 fn nowNs() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
@@ -3474,6 +3520,12 @@ const ChunkPrefill = struct {
     b_hmx_moe_a: VkBuf = undefined,
     b_hmx_moe_out: VkBuf = undefined,
     hmx_moe_blob: ?*anyopaque = null,
+    /// Per-slot packed q2s blob (TF_VK_HMX_MOE): blob[sl] is valid while slot_key_at_pack[sl] == ec.slot_key[sl].
+    hmx_moe_slot_blob: []?*anyopaque = &.{},
+    hmx_moe_slot_key: []i32 = &.{},
+    hmx_moe_packed: usize = 0,
+    hmx_moe_pack_cap: usize = 512,
+    hmx_moe_packs: u64 = 0,
     hmx_moe_gs: [3]f32 = .{ 1, 1, 1 },
     hmx_moe_secs: u64 = 0,
     hmx_moe_pack_secs: u64 = 0,
@@ -4699,7 +4751,14 @@ pub const VkQwen4Engine = struct {
                             ck.?.b_hmx_moe_a = b_ha;
                             ck.?.b_hmx_moe_out = b_ho;
                             ck.?.hmx_moe_blob = blob;
-                            std.debug.print("VK_PREFILL_HMX_MOE on: per-expert moe_expert_m blob={d}B (CDSP)\n", .{c.tf_hmx_moe_expert_q2s_bytes(D, MI)});
+                            ck.?.hmx_moe_slot_blob = try a.alloc(?*anyopaque, ec.full_slots);
+                            @memset(ck.?.hmx_moe_slot_blob, null);
+                            ck.?.hmx_moe_slot_key = try a.alloc(i32, ec.full_slots);
+                            @memset(ck.?.hmx_moe_slot_key, -1);
+                            if (std.c.getenv("TF_VK_HMX_MOE_PACK_MAX")) |ep| {
+                                ck.?.hmx_moe_pack_cap = std.fmt.parseInt(usize, std.mem.span(ep), 10) catch 512;
+                            }
+                            std.debug.print("VK_PREFILL_HMX_MOE on: per-expert moe_expert_m blob={d}B (CDSP) pack_cap={d} slots (max {d} MB)\n", .{ c.tf_hmx_moe_expert_q2s_bytes(D, MI), ck.?.hmx_moe_pack_cap, ck.?.hmx_moe_pack_cap * c.tf_hmx_moe_expert_q2s_bytes(D, MI) / (1024 * 1024) });
                         } else {
                             std.debug.print("VK_PREFILL_HMX_MOE off: blob alloc failed\n", .{});
                         }
@@ -5078,8 +5137,11 @@ pub const VkQwen4Engine = struct {
             }
             if (eng.ck) |k| {
                 if (k.hmx_moe_blob) |b| c.tf_hmx_free_weight(b);
+                for (k.hmx_moe_slot_blob) |sb| {
+                    if (sb) |b| c.tf_hmx_free_weight(b);
+                }
                 if (k.hmx_moe_calls > 0) {
-                    std.debug.print("VK_HMX_MOE_STAT calls={d} total_ms={d} pack_ms={d}\n", .{ k.hmx_moe_calls, k.hmx_moe_secs / 1_000_000, k.hmx_moe_pack_secs / 1_000_000 });
+                    std.debug.print("VK_HMX_MOE_STAT calls={d} total_ms={d} pack_ms={d} packs={d} packed_slots={d}\n", .{ k.hmx_moe_calls, k.hmx_moe_secs / 1_000_000, k.hmx_moe_pack_secs / 1_000_000, k.hmx_moe_packs, k.hmx_moe_packed });
                 }
             }
             c.tf_hmx_shutdown();
@@ -5087,6 +5149,8 @@ pub const VkQwen4Engine = struct {
         if (eng.ck) |k| {
             eng.a.free(k.pin_list);
             eng.a.free(k.n_uniq);
+            if (k.hmx_moe_slot_blob.len > 0) eng.a.free(k.hmx_moe_slot_blob);
+            if (k.hmx_moe_slot_key.len > 0) eng.a.free(k.hmx_moe_slot_key);
         }
         eng.ec.deinit(eng.a);
         eng.ple_policy.deinit();
@@ -7456,8 +7520,6 @@ pub const VkQwen4Engine = struct {
                     // Routed expert MLP on the Hexagon NPU: for each expert in the chunk's union,
                     // gather its token rows (b_moe_x_mb rows), pack its q2s blob from the cache slot,
                     // run moe_expert_m with the per-row router weight, scatter into b_moe_ys.
-                    const a_buf = ck.b_hmx_moe_a.asU16();
-                    const o_buf = ck.b_hmx_moe_out.asU16();
                     const ys = ck.b_moe_ys_mb.asU16();
                     const t_hmx0: u64 = nowNs();
                     // (a) per-expert token lists: pairs_u32 built in the moe_mb_on block (tok, out_row)
@@ -7474,17 +7536,55 @@ pub const VkQwen4Engine = struct {
                         const cnt: u32 = counts[e];
                         if (cnt == 0) continue;
                         const off = exp_off2[e];
-                        // pack the slot's gate/up/down into the rpcmem blob
-                        const wslot = eng.ec.weightSlice(@intCast(sl));
-                        const sslot = eng.ec.b_s.ptr[@as(usize, @intCast(sl)) * eng.ec.s_stride ..][0..eng.ec.s_stride];
-                        const tpk: u64 = nowNs();
-                        if (c.tf_hmx_pack_moe_expert_q2s_into(ck.hmx_moe_blob, wslot.ptr, sslot.ptr, eng.D, eng.MI) != 0) return error.HmxMoePackFailed;
-                        ck.hmx_moe_pack_secs += nowNs() - tpk;
-                        // gather the rows for this expert
+                        const slu: usize = @intCast(sl);
+                        // (b) the slot's packed q2s blob: packed once per cache slot, kept until the slot is
+                        // reloaded (slot_key changes) or the pack cap is reached (then pack into the scratch blob).
+                        var blob: ?*anyopaque = null;
+                        if (ck.hmx_moe_slot_blob[slu]) |sb| {
+                            if (ck.hmx_moe_slot_key[slu] == eng.ec.slot_key[slu]) {
+                                blob = sb;
+                            } else {
+                                c.tf_hmx_free_weight(sb);
+                                ck.hmx_moe_slot_blob[slu] = null;
+                                ck.hmx_moe_slot_key[slu] = -1;
+                                ck.hmx_moe_packed -= 1;
+                            }
+                        }
+                        if (blob == null) {
+                            const wslot = eng.ec.weightSlice(slu);
+                            const sslot = eng.ec.b_s.ptr[slu * eng.ec.s_stride ..][0..eng.ec.s_stride];
+                            const tpk: u64 = nowNs();
+                            if (ck.hmx_moe_packed < ck.hmx_moe_pack_cap) {
+                                const nb = c.tf_hmx_alloc_moe_expert_blob(eng.D, eng.MI);
+                                if (nb) |b| {
+                                    if (c.tf_hmx_pack_moe_expert_q2s_into(b, wslot.ptr, sslot.ptr, eng.D, eng.MI) != 0) {
+                                        c.tf_hmx_free_weight(b);
+                                        return error.HmxMoePackFailed;
+                                    }
+                                    ck.hmx_moe_slot_blob[slu] = b;
+                                    ck.hmx_moe_slot_key[slu] = eng.ec.slot_key[slu];
+                                    ck.hmx_moe_packed += 1;
+                                    ck.hmx_moe_packs += 1;
+                                    blob = b;
+                                }
+                            }
+                            if (blob == null) {
+                                // pack cap reached (or alloc failed): per-chunk scratch pack, old behaviour
+                                if (c.tf_hmx_pack_moe_expert_q2s_into(ck.hmx_moe_blob, wslot.ptr, sslot.ptr, eng.D, eng.MI) != 0) return error.HmxMoePackFailed;
+                                ck.hmx_moe_packs += 1;
+                                blob = ck.hmx_moe_blob;
+                            }
+                            ck.hmx_moe_pack_secs += nowNs() - tpk;
+                        }
+                        const bptr = blob.?;
+                        // gather the rows for this expert, bf16 -> fp16 straight into the DSP input buffer
                         var nrow: u32 = 0;
                         var row_tok: [128]u32 = undefined;
                         var row_w: [128]f32 = undefined;
                         var row_slot: [128]u32 = undefined;
+                        const a_ptr = c.tf_hmx_moe_a_ptr();
+                        const o_ptr = c.tf_hmx_moe_o_ptr();
+                        ck.hmx_moe_gs = .{ eng.ec.b_gs_gate.asF32()[slu], eng.ec.b_gs_up.asF32()[slu], eng.ec.b_gs_down.asF32()[slu] };
                         var ri: u32 = 0;
                         while (ri < cnt) {
                             const p = pairs_u32[(off + ri) * 2 + 0];
@@ -7492,32 +7592,29 @@ pub const VkQwen4Engine = struct {
                             const slot = orow - p * @as(u32, @intCast(tk));
                             const wgt: f32 = 1.0; // combine_mb applies the router weight; don't fold it twice
                             // new row: a token may pick the same expert once (top-k unique), so rows are 1:1
-                            @memcpy(a_buf[nrow * eng.D ..][0..eng.D], @as([]const u16, std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(ck.b_moe_x_mb.ptr[@as(usize, p) * eng.D * 2 ..][0 .. eng.D * 2])))));
+                            const src: [*]const u16 = @ptrCast(@alignCast(ck.b_moe_x_mb.ptr + @as(usize, p) * eng.D * 2));
+                            bf16ToF16Row(a_ptr + @as(usize, nrow) * eng.D, src, eng.D);
                             row_tok[nrow] = p;
                             row_w[nrow] = wgt;
                             row_slot[nrow] = slot;
                             nrow += 1;
                             ri += 1;
                             if (nrow == 128) {
-                                const slu: usize = @intCast(sl);
-                                ck.hmx_moe_gs = .{ eng.ec.b_gs_gate.asF32()[slu], eng.ec.b_gs_up.asF32()[slu], eng.ec.b_gs_down.asF32()[slu] };
-                                if (c.tf_hmx_moe_expert_m(a_buf.ptr, ck.hmx_moe_blob, &ck.hmx_moe_gs, &row_w, o_buf.ptr, eng.D, eng.MI, nrow, 0, 0, null) != 0) return error.HmxMoeFailed;
+                                if (c.tf_hmx_moe_expert_m_inplace(bptr, &ck.hmx_moe_gs, &row_w, eng.D, eng.MI, nrow, 0) != 0) return error.HmxMoeFailed;
                                 ck.hmx_moe_calls += 1;
                                 for (0..nrow) |r| {
-                                    const dst = ys[(row_tok[r] * @as(u32, @intCast(tk)) + row_slot[r]) * eng.D ..][0..eng.D];
-                                    @memcpy(dst, o_buf[r * eng.D ..][0..eng.D]);
+                                    const dst: [*]u16 = @ptrCast(@alignCast(ys.ptr + (row_tok[r] * @as(u32, @intCast(tk)) + row_slot[r]) * eng.D));
+                                    f16ToBf16Row(dst, o_ptr + r * eng.D, eng.D);
                                 }
                                 nrow = 0;
                             }
                         }
                         if (nrow > 0) {
-                            const slu: usize = @intCast(sl);
-                            ck.hmx_moe_gs = .{ eng.ec.b_gs_gate.asF32()[slu], eng.ec.b_gs_up.asF32()[slu], eng.ec.b_gs_down.asF32()[slu] };
-                            if (c.tf_hmx_moe_expert_m(a_buf.ptr, ck.hmx_moe_blob, &ck.hmx_moe_gs, &row_w, o_buf.ptr, eng.D, eng.MI, nrow, 0, 0, null) != 0) return error.HmxMoeFailed;
+                            if (c.tf_hmx_moe_expert_m_inplace(bptr, &ck.hmx_moe_gs, &row_w, eng.D, eng.MI, nrow, 0) != 0) return error.HmxMoeFailed;
                             ck.hmx_moe_calls += 1;
                             for (0..nrow) |r| {
-                                const dst = ys[(row_tok[r] * @as(u32, @intCast(tk)) + row_slot[r]) * eng.D ..][0..eng.D];
-                                @memcpy(dst, o_buf[r * eng.D ..][0..eng.D]);
+                                const dst: [*]u16 = @ptrCast(@alignCast(ys.ptr + (row_tok[r] * @as(u32, @intCast(tk)) + row_slot[r]) * eng.D));
+                                f16ToBf16Row(dst, o_ptr + r * eng.D, eng.D);
                             }
                         }
                     }
@@ -7676,7 +7773,7 @@ pub const VkQwen4Engine = struct {
                 t_mtp_ns / 1_000_000,
             });
             if (ck.hmx_moe_calls > 0) {
-                std.debug.print("VK_HMX_MOE_CHUNK calls={d} total_ms={d} pack_ms={d}\n", .{ ck.hmx_moe_calls, ck.hmx_moe_secs / 1_000_000, ck.hmx_moe_pack_secs / 1_000_000 });
+                std.debug.print("VK_HMX_MOE_CHUNK calls={d} total_ms={d} pack_ms={d} packs={d} slots={d}\n", .{ ck.hmx_moe_calls, ck.hmx_moe_secs / 1_000_000, ck.hmx_moe_pack_secs / 1_000_000, ck.hmx_moe_packs, ck.hmx_moe_packed });
                 ck.hmx_moe_secs = 0; ck.hmx_moe_pack_secs = 0;
             }
         }

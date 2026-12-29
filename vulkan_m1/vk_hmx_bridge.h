@@ -206,6 +206,20 @@ int tf_hmx_moe_expert_m(
     float *prof_out
 );
 
+/* Host-fp16 variant of moe_expert_m: caller fills tf_hmx_moe_a_ptr() with M*K
+ * fp16 values and reads the fp16 output from tf_hmx_moe_o_ptr(). */
+int tf_hmx_moe_expert_m_inplace(
+    const void *B_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint32_t K,
+    uint32_t mi,
+    uint32_t M,
+    uint32_t mode
+);
+uint16_t *tf_hmx_moe_a_ptr(void);
+uint16_t *tf_hmx_moe_o_ptr(void);
+
 #ifdef __cplusplus
 }
 #endif

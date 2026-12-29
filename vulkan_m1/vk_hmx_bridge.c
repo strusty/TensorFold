@@ -1150,13 +1150,11 @@ int tf_hmx_pack_moe_expert_q2s_into(void *dst, const uint8_t *w_q2, const uint8_
 }
 
 /* M rows of ONE expert (method 9): OUT[m] = weights[m] * MoE_e(A[m]).
- * A_bf16 M x K, OUT_bf16 M x K, weights M floats, gs 3 floats. */
-int tf_hmx_moe_expert_m(
-    const uint16_t *A_bf16,
+ * A_fp16 M x K, OUT_fp16 M x K, weights M floats, gs 3 floats. */
+static int moe_expert_m_invoke(
     const void *B_rpcmem,
     const float *gs,
     const float *weights,
-    uint16_t *OUT_bf16,
     uint32_t K,
     uint32_t mi,
     uint32_t M,
@@ -1164,16 +1162,13 @@ int tf_hmx_moe_expert_m(
     int do_prof,
     float *prof_out
 ) {
-    if (!B_rpcmem || !gs || !weights || !OUT_bf16 || M == 0) return -1;
+    if (!B_rpcmem || !gs || !weights || M == 0) return -1;
     if (!g_ready) {
         if (tf_hmx_reconnect() != 0) return -1;
     }
     if ((K % 512u) != 0 || (mi & 63u) != 0 || mi == 0 || M > 128u) return -2;
     size_t b_bytes = tf_hmx_moe_expert_q2s_bytes(K, mi);
     if (b_bytes == 0 || M * K > g_a_cap || M * K > g_c_cap) return -3;
-
-    for (uint32_t r = 0; r < M; r++)
-        convert_bf16_to_fp16_row(g_a_buf + (size_t)r * K, A_bf16 + (size_t)r * K, K);
 
     static float g_prof_buf9[8] __attribute__((aligned(128)));
     for (int i = 0; i < 8; i++) g_prof_buf9[i] = 0.0f;
@@ -1221,11 +1216,57 @@ int tf_hmx_moe_expert_m(
             return rc;
         }
     }
-
     if (prof_out) for (int i = 0; i < 8; i++) prof_out[i] = g_prof_buf9[i];
+    return 0;
+}
+
+int tf_hmx_moe_expert_m(
+    const uint16_t *A_bf16,
+    const void *B_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint16_t *OUT_bf16,
+    uint32_t K,
+    uint32_t mi,
+    uint32_t M,
+    uint32_t mode,
+    int do_prof,
+    float *prof_out
+) {
+    if (!B_rpcmem || !gs || !weights || !OUT_bf16 || M == 0) return -1;
+    if (!g_ready) {
+        if (tf_hmx_reconnect() != 0) return -1;
+    }
+    if ((K % 512u) != 0 || (mi & 63u) != 0 || mi == 0 || M > 128u) return -2;
+    size_t b_bytes = tf_hmx_moe_expert_q2s_bytes(K, mi);
+    if (b_bytes == 0 || M * K > g_a_cap || M * K > g_c_cap) return -3;
+
+    for (uint32_t r = 0; r < M; r++)
+        convert_bf16_to_fp16_row(g_a_buf + (size_t)r * K, A_bf16 + (size_t)r * K, K);
+
+    int rc = moe_expert_m_invoke(B_rpcmem, gs, weights, K, mi, M, mode, do_prof, prof_out);
+    if (rc != 0) return rc;
     for (uint32_t r = 0; r < M; r++)
         convert_fp16_to_bf16_row(OUT_bf16 + (size_t)r * K, g_c_buf + (size_t)r * K, K);
     return 0;
 }
+
+/* Host-fp16 variant: the caller writes the M x K fp16 activations straight
+ * into tf_hmx_moe_a_ptr() and reads the fp16 result from tf_hmx_moe_o_ptr(),
+ * so there is no extra bf16<->fp16 pass or copy on the host. */
+int tf_hmx_moe_expert_m_inplace(
+    const void *B_rpcmem,
+    const float *gs,
+    const float *weights,
+    uint32_t K,
+    uint32_t mi,
+    uint32_t M,
+    uint32_t mode
+) {
+    return moe_expert_m_invoke(B_rpcmem, gs, weights, K, mi, M, mode, 0, NULL);
+}
+
+uint16_t *tf_hmx_moe_a_ptr(void) { return g_a_buf; }
+uint16_t *tf_hmx_moe_o_ptr(void) { return g_c_buf; }
 
 #endif
