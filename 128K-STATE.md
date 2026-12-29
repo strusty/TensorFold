@@ -209,3 +209,71 @@ Phone (tf128k build 1772eee12, run128k.sh env: CTX 4096, hmx=1 chunk=1024, MTP=1
   => at 2,138 tokens the sparse path is 2.26x SLOWER (indexer chain: 640-row proj/token + prep/pool/
      score/select per token costs more than the 22 dropped blocks save). Sparse only pays much deeper.
   Thermal 0/level 90 at start (328 K).
+
+## Progress 12-29 (eighth pass: reference check vs checkpoint, scale timing, prefix reuse)
+
+### 1. Correctness vs the checkpoint (audit B2 / steering 2)
+
+Added `TF_VK_QSA_DUMP_SITE=<path>` (f41/41bef5416, def30f9ca): dumps the first indexer site's
+(scores, ids, IQ[4x128], IK[4x128], POOL[complete x 128]) plus an 8-row ring (slot = pos & 7) of
+the 640-row projection output (IQK) and of the projection input (b_mixed, or b_hmx_mixed on the HMX
+chunk path). `TF_VK_PREFIX_DBG=1` prints why prefix reuse did/did not fire (f91553b24).
+
+Also fixed (41bef5416): `b_qsa_iqk` was sized for the chunk only when TF_VK_HMX_PREFILL was on, so
+chunked prefill + QSA_IDX=1 + HMX off overflowed into the neighbouring buffers. Now sized whenever
+TF_VK_PREFILL_CHUNK is set.
+
+Reference script /tmp/qsa_phone_ref.py: Q4 group-64 dequant of
+model.language_model.layers.<L>.self_attn.indexer.index_qk_proj.weight (same min/span/15 rule as
+loadQ4Chunked), IQK = X @ Wdq^T rounded to bf16; then RMSNorm(x * 1/sqrt(mean(x^2)+1e-6) * (1+gamma))
+with gamma = q/k_layernorm.weight; partial RoPE first 64 dims, halves layout, theta 1e7; pool = bf16
+mean of 4 keys -> norm -> rope at block*4; score = sum_h max(dot(q_h,pool),0)/sqrt(128); select top-k
+ties earlier, position order, plus unfinished-block tokens.
+
+PHONE (S26 Ultra, 12-29 16:54, p2200 2,138 tok, CTX 4096, hmx=1 chunk=1024, MTP=1, QSA_TOP=64,
+max_tokens=128, qsa_idx=1, therm 0->0, skin 36.1->?):
+  hdr pos=2135 complete=534 nids=256 top=64 layer=3 rows=8 pos0=2048 chunk_ntok=88
+  IQK (checkpoint Q4 g64) max abs err 3.906e-02  corr 0.999975   (max |iqk| 8.062)
+  IQ  (idx_prep: rmsnorm+rope) max abs err 7.737e-03            (max |iq| 3.797)
+  IQ  (full chain from checkpoint: iqk_ref -> norm -> rope) 4.442e-02
+  IK  (raw key ring) 0.000e+00
+  POOL (last block 533) 3.781e-03                               (max |pool| 6.219)
+  SCORE 1.471e-06                                               (max score 11.2715)
+  SELECT ids_match=True n=256 (cpu 256)
+=> idx_prep and idx_pool now compared with an independent calculation from the checkpoint.
+Host lavapipe gave the same chain (IQ 8.05e-3, POOL 3.43e-3, SCORE 1.6e-6, SELECT match) but its
+IQK is 2x even 64-groups: lavapipe reports subgroup=8 while the phone has subgroup=64, so
+xor_reduce16 over 16 lanes doubles even groups and drops odd ones. Host-only artifact, not a kernel bug.
+
+### 2. Scale timing (audit B2 / steering 3)
+
+All on the phone, same build (freya-build128k @ 41bef5416), run128k.sh env (CTX per run, hmx=1
+chunk=1024, PREFILL_MB=1, MTP=1, cache 3072 MB, max_tokens=128), QSA_IDX unset vs 1.
+logs: bench/results/scale128k-p4400.log, scale128k-8k16k.log.
+
+  p4400 (4,254 tok), CTX 8192, therm 0 skin 31.8 -> 1 skin 40.3:
+    gate OFF: VK_ENGINE_READY max_ctx=8192 qsa_idx=0; prefill 49,380 ms (86.15 t/s); decode 8.69 t/s
+              logits_sha 07edadf8d24ec7de
+    gate ON : qsa_idx=1; prefill 139,609 ms (30.47 t/s); decode 7.39 t/s; sha ed74f7961ebdaecc
+              (therm 1 skin 40.3 -> 2 skin 42.3)
+    gate OFF (repeat): prefill 72,638 ms (58.56 t/s); decode 7.52 t/s; sha 07edadf8d24ec7de (same)
+  p7900 (7,835 tok), CTX 8192:
+    gate OFF: prefill 115,758 ms (67.68 t/s); decode 2.30 t/s; sha 78f8f696df58d1df; therm 1->3 skin 38.6->42.7
+    gate ON : prefill 348,208 ms (22.50 t/s); decode 8.16 t/s; sha 340e5b08934c37d7; therm 3->3 skin 42.7->45.3
+  p15900 (15,916 tok), CTX 16384:
+    gate OFF: prefill 319,723 ms (49.78 t/s); decode 4.12 t/s; sha 1442b6ef04a5ab8d; therm 3->3 skin 45.3->43.8
+    gate ON : prefill 712,872 ms (22.33 t/s); decode 8.99 t/s; sha 7569b9b08e920897; therm 3->3 skin 43.8->43.8
+
+  Sparse (TOP=512 default) is slower at every size: 2.8x at 4.2k, 3.0x at 7.8k, 2.2x at 15.9k.
+  Decode numbers are unreliable while thermal status is 3 (throttling); the prefill comparison holds
+  (same build, same session, A/B/A at 4.4k reproduces the same sha for gate OFF).
+  16k fits (rss 1739 MB, swap 0); at 128k the 22 KB/token KV alone is ~2.9 GB beside 3 GB cache.
+
+### 3. Prefix reuse / snapshots (interrupted question)
+
+TF_VK_PREFIX_DBG=1 shows reuse never fires in a normal multi-turn chat: turn 2's token ids diverge
+from eng.stepped_ids at index 34 (the assistant text re-tokenizes differently: old {248068,248069,10917}
+vs new {248068,248069,10025,...}). So the comparison in vk_android_chat.zig line 209 fails and the
+engine resets. Phone: reuse ON vs TF_VK_DISABLE_PREFIX_REUSE=1 gave the same logits_sha
+(turn1 9b1e249198f961e0, turn2 c813ba4b8f217aff) and prefix_reused=0 both times. No snapshot
+save/restore of IK/pools exists yet, and it is not being exercised by multi-turn chat today.
