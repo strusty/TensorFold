@@ -108,3 +108,46 @@ after the phone had been running a while (thermal?); chunk 512/256 always comple
 
 Remaining: m2 (recordFrontM2) and mb (recordFrontMb) projections + indexer chain; HMX prefill path; snapshots/prefix
 reuse of index keys/pools; MAX_CTX raise (stepped_ids 4096, vk_android_chat cap 4096, app budgets).
+
+## Progress 12-29 (fifth pass: m2/mb sparse indexer chain + MAX_CTX raise; host-verified)
+
+HEAD: c9f2a2142 (plus this note).
+- vk_engine.zig: qsaIdxToken(ls, pos, iqk_off) — the per-token indexer chain used by both batched paths:
+  idx_prep(pos) (IK ring + IQ) every token; idx_pool(block=pos/4) when pos%4==3; when complete=(pos+1)/4 > qsa_top:
+  idx_score(0, complete) + idx_select(complete, ntok, top, 4) into the site's b_ids. Returns {sparse, nids}.
+- recordFrontM2 (chunked prefill / MTP pairs): 640-row projection of both tokens via p_gemv_m2 into b_qsa_iqk
+  (y_stride 640, m2 layout: token t at t*640) when TF_VK_QSA_IDX=1; then per token qsaIdxToken(pos, t*640) and its
+  own qsa_attn dispatch (s_qsa_attn / s_qsa_attn_t1) with sparse/nids. Token t+1's select overwrites b_ids, so
+  each token's attn is dispatched (barrier) before the next token's chain.
+- recordFrontMb (stepMulti 4-token verify): 640-row projection via VK_PIPE_Q4_GEMV_SN4_MB (ls.s_qsa_idx_proj_mb,
+  n=640, y_stride 640, n_tok tokens into b_qsa_iqk = m2_mult*640 bf16) then per token qsaIdxToken + one
+  qsa_attn_mb dispatch per token (n_tok=1, tok_off=t, sparse/nids).
+- shaders/qsa_attn_mb.comp: sparse loop bound fixed: ntok_max = (pc.sparse!=0) ? pc.nids : (pos0 + t0 + cnt)
+  (was always pos0+t0+cnt, so a sparse list was truncated to the chunk end).
+- qsa_attn_mb sets now bind the per-site ids buffer (ls.b_qsa_ids_id) when present, like qsa_attn; qsa_attn_d4 too.
+- TF_VK_QSA_IDX_DBG now also prints VK_QSA_MB pos= complete= nids= sparse=1 per indexed token of a batched path,
+  and after a submit+wait qsaDumpAfterWait() dumps the first site's SC[complete]+IDS[nids] (TF_VK_QSA_DUMP) and
+  IQ+POOL (TF_VK_QSA_DUMP_IQ) using the last select's (pos, complete, nids).
+- MAX_CTX: vk_android_chat.zig cap 4096 -> 16384; stepped_ids [4096] -> [16384]. Checked other fixed per-token
+  arrays: tok_ns [2049] is a decode timing array (bounded by max_tokens, not context); emb scratch [4096] u8 is
+  one row (D*2 = 4096 B); ple_lut 256; nothing else scales with MAX_CTX. Pooled keys ((MAX_CTX+3)/4*128 bf16 x 11
+  sites) = 11.5 MB at 16384; KV 22 KB/token = 352 MB at 16384.
+- App side (NOT in this worktree; report only): EngineSetup.java MAX_CTX=4096 budget and the app prompt cap must
+  be raised to use 16384 (TF_VK_MAX_CTX accepts up to 16384 now).
+
+Verified on the HOST rig (lavapipe, out128k, 12-29 05:xx):
+- p550 gate off vs on (MTP=0, no chunk): logits_sha 76fcc23b772f4392 both (below threshold unchanged).
+- p550, TF_VK_QSA_TOP=64, MTP=1 PREFILL_CHUNK=256 (m2 path, 552 tok): complete=137, nids=258, GPU SC vs CPU from
+  dumped IQ/POOL max err 1.5e-6, selected ids == CPU top-64 (ties earlier) + tail; logits_sha 4e9ab47068f1224e.
+- p550, MTP=1 MTP_DEPTH=2 (stepMulti -> mb path, 555 tok), TOP=64: complete=138, nids=258, max err 5.4e-7,
+  ids == CPU top-64; logits_sha a52f4de26ff0db83.
+- p550, MTP_DEPTH=2 gate off vs on (top=512, below threshold): 0686f801f602d398 both.
+- p2200 (2138 tok), MTP=0, PREFILL_CHUNK=256 (chunked prefill through recordFrontM2), top=512: sparse through
+  prefill+decode; two runs logits_sha 3abf73d1c4a4a490 both; VK_QSA_MB pos=2138 complete=534 nids=2051; dumped
+  IDS tail [2133..2138] ascending.
+
+Note: recordFrontMb is only reached by stepMulti (MTP depth>1); the prompt itself is read through
+prefillChunk -> recordFrontM2 (2 tokens/unit), which is the path that matters at 128k and is now sparse too.
+
+Remaining: m2/mb HMX prefill path (TF_VK_HMX_PREFILL, Hexagon v81) still dense for QSA; snapshots/prefix reuse of
+IK/pools; phone A/B (phone offline since ~03:00); EngineSetup.java MAX_CTX raise (app repo).
