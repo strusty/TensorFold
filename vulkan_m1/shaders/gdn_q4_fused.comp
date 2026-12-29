@@ -1,0 +1,137 @@
+#version 450
+#include "common.glsl"
+
+// Fused GDN q/z/b/a projections: ONE dispatch for the four Q4 GEMVs that share the
+// same input vector (b_mixed) and write disjoint ranges of b_gdn_in.
+// Bit-identical math to q4_gemv.comp (same 16-lane sub-warp layout, same group order,
+// same dot8_q4 and xor_reduce16, same bf16 store).
+// Dispatch: ((total + 15) / 16, 1, 1) with 64 threads/group; total = n_qkv + n_z + n_b + n_a.
+// Each 16-column workgroup lies inside one matrix (n_qkv/n_z/n_b are 16-aligned).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };       // packed 2x bf16
+layout(set = 0, binding = 1) readonly buffer WB0 { uint W8_0[]; };     // qkv
+layout(set = 0, binding = 2) readonly buffer SB0 { uint16_t SC0[]; };
+layout(set = 0, binding = 3) readonly buffer BB0 { uint16_t BI0[]; };
+layout(set = 0, binding = 4) readonly buffer WB1 { uint W8_1[]; };     // z
+layout(set = 0, binding = 5) readonly buffer SB1 { uint16_t SC1[]; };
+layout(set = 0, binding = 6) readonly buffer BB1 { uint16_t BI1[]; };
+layout(set = 0, binding = 7) readonly buffer WB2 { uint W8_2[]; };     // b
+layout(set = 0, binding = 8) readonly buffer SB2 { uint16_t SC2[]; };
+layout(set = 0, binding = 9) readonly buffer BB2 { uint16_t BI2[]; };
+layout(set = 0, binding = 10) readonly buffer WB3 { uint W8_3[]; };    // a
+layout(set = 0, binding = 11) readonly buffer SB3 { uint16_t SC3[]; };
+layout(set = 0, binding = 12) readonly buffer BB3 { uint16_t BI3[]; };
+layout(set = 0, binding = 13) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint k;
+    uint total;
+    uint n_qkv;
+    uint n_z;
+    uint n_b;
+    uint act_mode;   // 0 = none
+    uint streams;
+} pc;
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float dot8_q4(uint w8, float sc, float bi, float asum,
+              float a0, float a1, float a2, float a3,
+              float a4, float a5, float a6, float a7) {
+    float s = float(w8 & 15u) * a0;
+    s = fma(float((w8 >> 4u) & 15u), a1, s);
+    s = fma(float((w8 >> 8u) & 15u), a2, s);
+    s = fma(float((w8 >> 12u) & 15u), a3, s);
+    s = fma(float((w8 >> 16u) & 15u), a4, s);
+    s = fma(float((w8 >> 20u) & 15u), a5, s);
+    s = fma(float((w8 >> 24u) & 15u), a6, s);
+    s = fma(float(w8 >> 28u), a7, s);
+    return fma(s, sc, bi * asum);
+}
+
+// One matrix pass for the whole 16-column workgroup. L0 = local first column of this
+// workgroup inside the matrix, OFF = matrix offset in the output buffer.
+#define GDN_MAT(W, S, B, NN, L0, OFF) \
+    { \
+        uint n_ = (NN); \
+        uint l0_ = (L0); \
+        uint off_ = (OFF); \
+        uint K8 = pc.k >> 3u; \
+        uint G = pc.k >> 6u; \
+        uint G2 = pc.k >> 7u; \
+        uint half_g = lane >> 3u; \
+        float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0; \
+        uint c0 = l0_; \
+        uint c1 = min(l0_ + 1u, n_ - 1u); \
+        uint c2 = min(l0_ + 2u, n_ - 1u); \
+        uint c3 = min(l0_ + 3u, n_ - 1u); \
+        for (uint g2 = 0u; g2 < G2; ++g2) { \
+            uint x_idx = (g2 << 6u) + (lane << 2u); \
+            uint x01 = X2[x_idx]; \
+            uint x23 = X2[x_idx + 1u]; \
+            uint x45 = X2[x_idx + 2u]; \
+            uint x67 = X2[x_idx + 3u]; \
+            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); \
+            float a1 = uintBitsToFloat(x01 & 0xffff0000u); \
+            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); \
+            float a3 = uintBitsToFloat(x23 & 0xffff0000u); \
+            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); \
+            float a5 = uintBitsToFloat(x45 & 0xffff0000u); \
+            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); \
+            float a7 = uintBitsToFloat(x67 & 0xffff0000u); \
+            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7)); \
+            uint w_off = (g2 << 4u) + lane; \
+            uint g = (g2 << 1u) + half_g; \
+            uint gi0 = c0 * G + g; \
+            t0 += dot8_q4(W[c0 * K8 + w_off], bf(S[gi0]), bf(B[gi0]), asum, a0, a1, a2, a3, a4, a5, a6, a7); \
+            uint gi1 = c1 * G + g; \
+            t1 += dot8_q4(W[c1 * K8 + w_off], bf(S[gi1]), bf(B[gi1]), asum, a0, a1, a2, a3, a4, a5, a6, a7); \
+            uint gi2 = c2 * G + g; \
+            t2 += dot8_q4(W[c2 * K8 + w_off], bf(S[gi2]), bf(B[gi2]), asum, a0, a1, a2, a3, a4, a5, a6, a7); \
+            uint gi3 = c3 * G + g; \
+            t3 += dot8_q4(W[c3 * K8 + w_off], bf(S[gi3]), bf(B[gi3]), asum, a0, a1, a2, a3, a4, a5, a6, a7); \
+        } \
+        t0 = xor_reduce16(t0); \
+        t1 = xor_reduce16(t1); \
+        t2 = xor_reduce16(t2); \
+        t3 = xor_reduce16(t3); \
+        if (lane == 0u) { \
+            float vals[4] = float[4](t0, t1, t2, t3); \
+            for (uint j = 0u; j < 4u; ++j) { \
+                if (l0_ + j < n_) { \
+                    uint16_t r = to_bf16(vals[j]); \
+                    if (pc.act_mode == 1u) { \
+                        float d = cut(bf(r) / float(pc.streams)); \
+                        r = to_bf16(tf_silu(d)); \
+                    } \
+                    Y[off_ + l0_ + j] = r; \
+                } \
+            } \
+        } \
+    }
+
+void main() {
+    uint sub = gl_LocalInvocationID.x >> 4u;  // 0..3
+    uint lane = gl_LocalInvocationID.x & 15u; // 0..15
+    uint wg0 = gl_WorkGroupID.x * 16u;
+    uint col0 = (gl_WorkGroupID.x * 4u + sub) * 4u;
+    uint n0 = pc.n_qkv;
+    uint n1 = n0 + pc.n_z;
+    uint n2 = n1 + pc.n_b;
+    if (wg0 < n0) {
+        GDN_MAT(W8_0, SC0, BI0, n0, col0, 0u)
+    } else if (wg0 < n1) {
+        GDN_MAT(W8_1, SC1, BI1, pc.n_z, col0 - n0, n0)
+    } else if (wg0 < n2) {
+        GDN_MAT(W8_2, SC2, BI2, pc.n_b, col0 - n1, n1)
+    } else {
+        GDN_MAT(W8_3, SC3, BI3, pc.total - n2, col0 - n2, n2)
+    }
+}
