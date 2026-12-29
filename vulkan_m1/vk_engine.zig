@@ -2972,6 +2972,9 @@ const LayerSets = struct {
     hmx_q: ?*anyopaque = null,
     hmx_k: ?*anyopaque = null,
     hmx_v: ?*anyopaque = null,
+    hmx_sg: ?*anyopaque = null,
+    hmx_su: ?*anyopaque = null,
+    hmx_sd: ?*anyopaque = null,
     b_kc_id: i32 = -1,
     b_vc_id: i32 = -1,
     b_qn_id: i32 = -1,
@@ -3350,6 +3353,14 @@ pub fn envHmxPrefill() bool {
 
 /// TF_VK_HMX_MOE=1: run the routed expert MLP on the Hexagon NPU (per-expert batched
 /// moe_expert_m) inside chunked prefill instead of the GPU MB shaders. Requires HMX prefill.
+/// TF_VK_HMX_SHARED=1: run the dense shared expert (gate/up/silu/down, M=1) on the Hexagon CDSP
+/// (tf_hmx_gemm_q4_bf16) during decode instead of the GPU SHARED_GUA_Q4 + shared-down Q4_GEMV_SN.
+pub fn envHmxShared() bool {
+    const ep = std.c.getenv("TF_VK_HMX_SHARED") orelse return false;
+    const s = std.mem.span(ep);
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
 pub fn envHmxMoe() bool {
     const ep = std.c.getenv("TF_VK_HMX_MOE") orelse return false;
     const s = std.mem.span(ep);
@@ -3643,6 +3654,8 @@ pub const VkQwen4Engine = struct {
     mtp_rejected: u64 = 0,
 
     b_h: VkBuf,
+    b_mixed_rd: VkBuf,
+    b_mlp_out_rd: VkBuf,
     b_picks: VkBuf,
     b_ple_emb: VkBuf,
     b_ple_tail: VkBuf,
@@ -3720,6 +3733,12 @@ pub const VkQwen4Engine = struct {
     spec_margin: f32 = 0.10,
     hmx_prefill: bool = false,
     want_hmx_prefill: bool = false,
+    hmx_shared: bool = false,
+    hmx_shared_ns: u64 = 0,
+    hmx_shared_calls: u64 = 0,
+    hmx_shared_act: bool = false,
+    hmx_g: []u16 = undefined,
+    hmx_u: []u16 = undefined,
     want_prefill_chunk: u32 = 0,
     want_cache_mb: ?usize = null,
     thermal_st: c_int = 0,
@@ -4177,6 +4196,13 @@ pub const VkQwen4Engine = struct {
             ls.sd_w_id = sd.w.id;
             ls.sd_s_id = sd.s.id;
             ls.sd_b_id = sd.b.id;
+            if (want_hmx_prefill and envHmxShared()) {
+                const tp0 = nowNs();
+                ls.hmx_sg = c.tf_hmx_pack_q4_from_vk(sg.w.ptr, sg.s.asU16().ptr, sg.b.asU16().ptr, sg.n, sg.k);
+                ls.hmx_su = c.tf_hmx_pack_q4_from_vk(su.w.ptr, su.s.asU16().ptr, su.b.asU16().ptr, su.n, su.k);
+                ls.hmx_sd = c.tf_hmx_pack_q4_from_vk(sd.w.ptr, sd.s.asU16().ptr, sd.b.asU16().ptr, sd.n, sd.k);
+                if (L == 0) std.debug.print("VK_HMX_SHARED_PACK pack_ms={d} sg={d}x{d} su={d}x{d} sd={d}x{d}\n", .{ (nowNs() - tp0) / 1_000_000, sg.n, sg.k, su.n, su.k, sd.n, sd.k });
+            }
             if (want_mtp) {
                 const o_mn = [_]u64{ W * 2, D * 2, INJ_STRIDE_B, 0, W * 2 };
                 const r_mn = [_]u64{ W * 2, D * 2, INJ_STRIDE_B, 0, W * 2 };
@@ -4774,6 +4800,8 @@ pub const VkQwen4Engine = struct {
             .mtp = mtp_sets,
             .ck = ck,
             .b_h = b_h,
+            .b_mixed_rd = b_mixed,
+            .b_mlp_out_rd = b_mlp_out,
             .b_picks = b_picks,
             .b_ple_emb = b_ple_emb,
             .b_ple_tail = b_ple_tail,
@@ -4843,6 +4871,9 @@ pub const VkQwen4Engine = struct {
             .spec_max = spec_max,
             .spec_margin = spec_margin,
             .hmx_prefill = want_hmx_prefill and (ck != null) and ck.?.hmx_on,
+            .hmx_shared = want_hmx_prefill and envHmxShared() and layers[0].hmx_sg != null,
+            .hmx_g = try a.alloc(u16, MI),
+            .hmx_u = try a.alloc(u16, MI),
             .want_hmx_prefill = req_hmx_prefill,
             .want_prefill_chunk = ck_tok_pre,
             .want_cache_mb = envCacheMb(),
@@ -5075,6 +5106,9 @@ pub const VkQwen4Engine = struct {
                 c.tf_hmx_free_weight(ls.hmx_q);
                 c.tf_hmx_free_weight(ls.hmx_k);
                 c.tf_hmx_free_weight(ls.hmx_v);
+                c.tf_hmx_free_weight(ls.hmx_sg);
+                c.tf_hmx_free_weight(ls.hmx_su);
+                c.tf_hmx_free_weight(ls.hmx_sd);
             }
             if (eng.ck) |k| {
                 if (k.hmx_moe_blob) |b| c.tf_hmx_free_weight(b);
@@ -5083,6 +5117,11 @@ pub const VkQwen4Engine = struct {
                 }
             }
             c.tf_hmx_shutdown();
+        }
+        if (eng.hmx_shared) {
+            std.debug.print("VK_HMX_SHARED_STAT calls={d} total_ms={d} us_per_token={d}\n", .{ eng.hmx_shared_calls, eng.hmx_shared_ns / 1_000_000, if (eng.hmx_shared_calls > 0) eng.hmx_shared_ns / 1000 / eng.hmx_shared_calls else 0 });
+            eng.a.free(eng.hmx_g);
+            eng.a.free(eng.hmx_u);
         }
         if (eng.ck) |k| {
             eng.a.free(k.pin_list);
@@ -5192,13 +5231,17 @@ pub const VkQwen4Engine = struct {
     fn recordMoe(eng: *VkQwen4Engine, ls: LayerSets) void {
         const pc_gus: PcMoeGus = .{ .slots = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
         c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU, eng.s_moe_gus, &pc_gus, @sizeOf(PcMoeGus), (eng.MI + 1) / 2, eng.TK, 1);
-        const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-        c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_sh_gua, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+        if (!eng.hmx_shared_act) {
+            const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
+            c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_sh_gua, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+        }
         c.tf_vk_l0_barrier(eng.vk);
         const pc_md2: PcMoe = .{ .slots = eng.TK, .n = eng.D, .k = eng.MI, .repeat = 1, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .w_off = eng.ec.gate_w + eng.ec.up_w, .s_off = eng.ec.gate_s + eng.ec.up_s, .half_slots = eng.ec.half_slots };
         c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_NVFP4, eng.s_moe_down, &pc_md2, @sizeOf(PcMoe), (eng.D + 3) / 4, eng.TK, 1);
-        const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
-        c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_sn, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+        if (!eng.hmx_shared_act) {
+            const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
+            c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_sn, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+        }
         c.tf_vk_l0_barrier(eng.vk);
         const pc_cb: PcComb = .{ .hidden = eng.D, .topk = eng.TK };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE, eng.s_combine, &pc_cb, @sizeOf(PcComb), eng.D / 128, 1, 1);
@@ -5378,6 +5421,8 @@ pub const VkQwen4Engine = struct {
             const res = try eng.stepPair(tok, tok, false, want_logits);
             return res.id0;
         }
+        eng.hmx_shared_act = eng.hmx_shared;
+        defer eng.hmx_shared_act = false;
         if (eng.pos >= eng.MAX_CTX) return error.ContextOverflow;
         if (eng.step_count % 24 == 0) {
             eng.thermal_st = c.tf_vk_thermal_status();
@@ -5440,6 +5485,32 @@ pub const VkQwen4Engine = struct {
                 }
             }
 
+            if (eng.hmx_shared) {
+                const th0: u64 = nowNs();
+                const a_ptr = eng.b_mixed_rd.asU16().ptr;
+                var hrc: c_int = c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_sg, eng.hmx_g.ptr, eng.MI, 0, 1, eng.D, eng.MI);
+                if (hrc == 0) hrc = c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_su, eng.hmx_u.ptr, eng.MI, 0, 1, eng.D, eng.MI);
+                if (hrc == 0) {
+                    const g = eng.hmx_g;
+                    const u = eng.hmx_u;
+                    for (0..eng.MI) |i| {
+                        const gv = bf(roundBf16(bf(g[i])));
+                        const uv = bf(roundBf16(bf(u[i])));
+                        const ex = @exp(-@abs(gv));
+                        const sv = if (gv < 0) gv * ex / (1 + ex) else gv / (1 + ex);
+                        g[i] = roundBf16(bf(roundBf16(sv)) * uv);
+                    }
+                    hrc = c.tf_hmx_gemm_q4_bf16(g.ptr, eng.MI, ls.hmx_sd, eng.b_mlp_out_rd.asU16().ptr, eng.D, 0, 1, eng.MI, eng.D);
+                }
+                if (hrc != 0) {
+                    std.debug.print("VK_HMX_SHARED_FAIL L={d} rc={d} (falling back to GPU)\n", .{ L, hrc });
+                    eng.hmx_shared = false;
+                    eng.hmx_shared_act = false;
+                } else {
+                    eng.hmx_shared_ns += nowNs() - th0;
+                    eng.hmx_shared_calls += 1;
+                }
+            }
             if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
             eng.recordMoe(ls);
 
