@@ -2,12 +2,13 @@
 #include "common.glsl"
 
 // Fused HC RMSNorm (+ optional in-place writeback) + HC inject bf16 GEMV (M=1).
-// Replaces hc_wb_norm.comp (1 WG, 256 thr, 16 barriers) followed by bf16_gemv.comp (S WGs, 32 thr, act_mode=2).
-// Dispatch: (1, 1, 1) with 256 threads (8 warps), shared xsh holds the stream matrix (16 KB).
+// Replaces hc_wb_norm.comp (1 WG, 256 thr) followed by bf16_gemv.comp (S WGs, 32 thr, act_mode=2).
+// Dispatch: (1, 1, 1) with 256 threads (8 warps).
 //
-// Norm: all 256 threads as in hc_wb_norm.comp; partial sums go to ss[s][blk][warp] with NO barrier in
-// the loops, then one barrier + thread 0 reduces each stream in the original tree (warp sums w=0..7
-// added in order, block sums blk=0..7 added in order), one barrier, then the write pass.
+// Norm: all 256 threads as in hc_wb_norm.comp, but the per-block partial sums are collected into
+// shared ss[blk][warp] and reduced once per stream (2 barriers/stream instead of 2 per block), and
+// the 8 block values are kept in registers for the write pass. The summation tree is the original
+// one: xor_reduce32 over each 32-lane warp, warp sums added w=0..7, blocks added blk=0..7.
 // Inject: verbatim bf16_gemv.comp act_mode=2 loop (same k0/k1 pair, same xor_reduce32, same act),
 // one warp per output column, 4x unrolled so loads overlap; accumulation order g=0..G-1 unchanged.
 // -> bit-identical b_normed (OUT) and b_inj (INJ).
@@ -28,8 +29,7 @@ layout(push_constant) uniform PC {
     float eps;
 } pc;
 
-shared uint16_t xsh[8192];
-shared float ss[8][8][8]; // [stream][blk][warp]
+shared float ss[8][8];   // [blk][warp] partial sums
 shared float sh_inv[8];
 
 void main() {
@@ -42,6 +42,7 @@ void main() {
 
     for (uint s = 0u; s < S; ++s) {
         float iv = pc.do_wb != 0u ? bf(INJ[s]) : 0.0;
+        uint16_t c[8];
         for (uint blk = 0u; blk < nt; ++blk) {
             uint j = (blk << 8u) + tid;
             uint idx = s * D + j;
@@ -53,36 +54,29 @@ void main() {
                 hbits = to_bf16(res);
                 H[idx] = hbits;
             }
-            xsh[idx] = hbits;
+            c[blk] = hbits;
             float v = bf(hbits);
             float p = xor_reduce32(v * v);
-            if (lane == 0u) ss[s][blk][warp] = p;
+            if (lane == 0u) ss[blk][warp] = p;
         }
-    }
-    barrier();
-    if (tid == 0u) {
-        for (uint s = 0u; s < S; ++s) {
+        barrier();
+        if (tid == 0u) {
             float total = 0.0;
             for (uint blk = 0u; blk < nt; ++blk) {
                 float bs = 0.0;
-                for (uint w = 0u; w < 8u; ++w) bs += ss[s][blk][w];
+                for (uint w = 0u; w < 8u; ++w) bs += ss[blk][w];
                 total += bs;
             }
             sh_inv[s] = 1.0 / sqrt(total / float(D) + pc.eps);
         }
-    }
-    barrier();
-    for (uint s = 0u; s < S; ++s) {
+        barrier();
         float inv = sh_inv[s];
         for (uint blk = 0u; blk < nt; ++blk) {
             uint j = (blk << 8u) + tid;
             uint idx = s * D + j;
-            uint16_t ov = to_bf16((bf(xsh[idx]) * inv) * NW[idx]);
-            OUT[idx] = ov;
-            xsh[idx] = ov;
+            OUT[idx] = to_bf16((bf(c[blk]) * inv) * NW[idx]);
         }
     }
-    barrier();
 
     // HC inject bf16 GEMV (verbatim bf16_gemv.comp act_mode=2), one warp per output column.
     uint col = warp;
@@ -94,16 +88,16 @@ void main() {
         for (; g + 4u <= G; g += 4u) {
             uint a = g << 6u;
             uint k0 = a + lane, k1 = k0 + 32u;
-            float p0 = fma(bf(xsh[k1]), bf(AI[col * K + k1]), fma(bf(xsh[k0]), bf(AI[col * K + k0]), 0.0));
+            float p0 = fma(bf(OUT[k1]), bf(AI[col * K + k1]), fma(bf(OUT[k0]), bf(AI[col * K + k0]), 0.0));
             uint b = (g + 1u) << 6u;
             uint k2 = b + lane, k3 = k2 + 32u;
-            float p1 = fma(bf(xsh[k3]), bf(AI[col * K + k3]), fma(bf(xsh[k2]), bf(AI[col * K + k2]), 0.0));
+            float p1 = fma(bf(OUT[k3]), bf(AI[col * K + k3]), fma(bf(OUT[k2]), bf(AI[col * K + k2]), 0.0));
             uint c2 = (g + 2u) << 6u;
             uint k4 = c2 + lane, k5 = k4 + 32u;
-            float p2 = fma(bf(xsh[k5]), bf(AI[col * K + k5]), fma(bf(xsh[k4]), bf(AI[col * K + k4]), 0.0));
+            float p2 = fma(bf(OUT[k5]), bf(AI[col * K + k5]), fma(bf(OUT[k4]), bf(AI[col * K + k4]), 0.0));
             uint d = (g + 3u) << 6u;
             uint k6 = d + lane, k7 = k6 + 32u;
-            float p3 = fma(bf(xsh[k7]), bf(AI[col * K + k7]), fma(bf(xsh[k6]), bf(AI[col * K + k6]), 0.0));
+            float p3 = fma(bf(OUT[k7]), bf(AI[col * K + k7]), fma(bf(OUT[k6]), bf(AI[col * K + k6]), 0.0));
             total += xor_reduce32(p0);
             total += xor_reduce32(p1);
             total += xor_reduce32(p2);
@@ -112,7 +106,7 @@ void main() {
         for (; g < G; ++g) {
             uint k0 = (g << 6u) + lane;
             uint k1 = k0 + 32u;
-            float p = fma(bf(xsh[k1]), bf(AI[col * K + k1]), fma(bf(xsh[k0]), bf(AI[col * K + k0]), 0.0));
+            float p = fma(bf(OUT[k1]), bf(AI[col * K + k1]), fma(bf(OUT[k0]), bf(AI[col * K + k0]), 0.0));
             total += xor_reduce32(p);
         }
         if (lane == 0u) {
