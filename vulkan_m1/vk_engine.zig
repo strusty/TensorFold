@@ -2972,6 +2972,12 @@ const LayerSets = struct {
     b_vc_id: i32 = -1,
     b_qn_id: i32 = -1,
     b_kn_id: i32 = -1,
+    // QSA indexer (per attention site): q/k layernorm (1+gamma), 640-row projection set, raw index key block, pooled keys
+    b_qsa_iqn_id: i32 = -1,
+    b_qsa_ikn_id: i32 = -1,
+    s_qsa_idx_proj: i32 = -1,
+    b_qsa_ik_id: i32 = -1,
+    b_qsa_pool_id: i32 = -1,
     s_qsa_prep_mb: i32 = -1,
     s_qsa_attn_mb: i32 = -1,
     s_attn_norm_mb: i32 = -1,
@@ -3056,6 +3062,11 @@ const MtpSets = struct {
     s_v: i32,
     s_qsa_prep: i32,
     s_qsa_attn: i32,
+    b_qsa_iqn_id: i32 = -1,
+    b_qsa_ikn_id: i32 = -1,
+    s_qsa_idx_proj: i32 = -1,
+    b_qsa_ik_id: i32 = -1,
+    b_qsa_pool_id: i32 = -1,
     s_wout: i32,
     s_mlp_wbnorm: i32,
     s_mlp_down: i32,
@@ -3321,6 +3332,14 @@ const PICKS_STRIDE_B: usize = 256;
 /// TF_VK_MTP_DEPTH=1|2|3: speculative draft depth when MTP head + Q4 + Q2 experts are active.
 /// Default 1 (2-token stepPair; fastest sustained throughput on UFS flash & 100% bit-exact with upstream).
 /// Set to 2 or 3 to opt into multi-token stepMulti experiments.
+/// TF_VK_QSA_IDX=1: dispatch the 640-row indexer projection per attention site (decode path). Default off:
+/// the dense path is unchanged (projection output goes to its own buffer).
+pub fn envQsaIdx() bool {
+    const ep = std.c.getenv("TF_VK_QSA_IDX") orelse return false;
+    const s = std.mem.span(ep);
+    return s.len > 0 and s[0] != 0;
+}
+
 pub fn envMtpDepth() u32 {
     if (std.c.getenv("TF_VK_MTP_DEPTH")) |ep| {
         const v = std.fmt.parseInt(u32, std.mem.span(ep), 10) catch 1;
@@ -3594,6 +3613,7 @@ pub const VkQwen4Engine = struct {
     log2_theta: f32,
 
     has_mtp: bool = false,
+    qsa_idx: bool = false,
     mtp_depth: u32 = 0,
     mtp_adapt: bool = false,
     mtp_margin1: f32 = 0.6,
@@ -3918,6 +3938,7 @@ pub const VkQwen4Engine = struct {
         const b_qsa_q = try VkBuf.alloc(vk, m2_mult * NQ * HD * 2);
         const b_qsa_out = try VkBuf.alloc(vk, m2_mult * NQ * HD * 2);
         const b_qsa_ids = try VkBuf.alloc(vk, 2052 * 4); // QSA selected token ids (sparse attention), unused while sparse=0
+        const b_qsa_iqk = try VkBuf.alloc(vk, m2_mult * 640 * 2); // QSA indexer 640-row projection output (4x128 query + 128 key)
         const b_branch = try VkBuf.alloc(vk, m2_mult * D * 2);
         const b_rlog = try VkBuf.alloc(vk, if (want_mtp) m2_mult * RLOG_STRIDE_B else (NE + 1) * 4);
         const b_picks = try VkBuf.alloc(vk, if (want_mtp) m2_mult * PICKS_STRIDE_B else (TK + 1) * 4);
@@ -4095,6 +4116,20 @@ pub const VkQwen4Engine = struct {
                 ls.b_kn_id = kn.id;
                 const q8p = if (want_mtp) p_gemv_m2 else p_gemv;
                 const q8s = if (want_mtp) p_gemv_sn_m2 else p_gemv_sn;
+                if (r.header.get(try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj.weight", .{L})) != null) {
+                    const iw = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.indexer.index_qk_proj.weight", .{L}), 640, D, load_scratch, q4_mode);
+                    const iqn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.indexer.q_layernorm.weight", .{L}), 128, centered, load_scratch);
+                    const ikn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.indexer.k_layernorm.weight", .{L}), 128, centered, load_scratch);
+                    const b_ik = try VkBuf.alloc(vk, 4 * 128 * 2); // raw index keys of the unfinished block (4 tokens x 128)
+                    const b_pool = try VkBuf.alloc(vk, ((MAX_CTX + 3) / 4) * 128 * 2); // pooled index keys per completed block
+                    @memset(b_ik.asU16(), 0);
+                    @memset(b_pool.asU16(), 0);
+                    ls.b_qsa_iqn_id = iqn.id;
+                    ls.b_qsa_ikn_id = ikn.id;
+                    ls.b_qsa_ik_id = b_ik.id;
+                    ls.b_qsa_pool_id = b_pool.id;
+                    ls.s_qsa_idx_proj = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, iw.w.id, iw.s.id, iw.b.id, b_qsa_iqk.id }, 5);
+                }
                 ls.s_q = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wq.w.id, wq.s.id, wq.b.id, b_qsa_in.id }, 5);
                 ls.s_k = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wk.w.id, wk.s.id, wk.b.id, b_qsa_in.id }, 5);
                 ls.s_v = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wv.w.id, wv.s.id, wv.b.id, b_qsa_in.id }, 5);
@@ -4409,6 +4444,13 @@ pub const VkQwen4Engine = struct {
             const m_wo = try loadDenseChunked(vk, &r, "mtp.layers.0.self_attn.o_proj.weight", D, NQ * HD, load_scratch, q4_mode);
             const m_qn = try loadF32Vec(vk, &r, "mtp.layers.0.self_attn.q_norm.weight", HD, centered, load_scratch);
             const m_kn = try loadF32Vec(vk, &r, "mtp.layers.0.self_attn.k_norm.weight", HD, centered, load_scratch);
+            const m_iw = try loadDenseChunked(vk, &r, "mtp.layers.0.self_attn.indexer.index_qk_proj.weight", 640, D, load_scratch, q4_mode);
+            const m_iqn = try loadF32Vec(vk, &r, "mtp.layers.0.self_attn.indexer.q_layernorm.weight", 128, centered, load_scratch);
+            const m_ikn = try loadF32Vec(vk, &r, "mtp.layers.0.self_attn.indexer.k_layernorm.weight", 128, centered, load_scratch);
+            const b_mtp_ik = try VkBuf.alloc(vk, 4 * 128 * 2);
+            const b_mtp_pool = try VkBuf.alloc(vk, ((MAX_CTX + 3) / 4) * 128 * 2);
+            @memset(b_mtp_ik.asU16(), 0);
+            @memset(b_mtp_pool.asU16(), 0);
             const m_mn = try loadF32Vec(vk, &r, "mtp.layers.0.mlp_hyper_connection.hc_norm.weight", W, centered, load_scratch);
             const m_md = try loadDenseChunked(vk, &r, "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", LR, W, load_scratch, q4_mode);
             const m_mu = try loadDenseChunked(vk, &r, "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", W, LR, load_scratch, q4_mode);
@@ -4463,6 +4505,11 @@ pub const VkQwen4Engine = struct {
                 .s_k = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q8_GEMV_SN, &[_]i32{ b_mixed.id, m_wk.w.id, m_wk.s.id, m_wk.b.id, b_qsa_in.id }, 5),
                 .s_v = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q8_GEMV_SN, &[_]i32{ b_mixed.id, m_wv.w.id, m_wv.s.id, m_wv.b.id, b_qsa_in.id }, 5),
                 .s_qsa_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP, &[_]i32{ b_qsa_in.id, m_qn.id, m_kn.id, b_qsa_q.id, b_mtp_kc.id, b_mtp_vc.id }, 6),
+                .b_qsa_iqn_id = m_iqn.id,
+                .b_qsa_ikn_id = m_ikn.id,
+                .b_qsa_ik_id = b_mtp_ik.id,
+                .b_qsa_pool_id = b_mtp_pool.id,
+                .s_qsa_idx_proj = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q8_GEMV, &[_]i32{ b_mixed.id, m_iw.w.id, m_iw.s.id, m_iw.b.id, b_qsa_iqk.id }, 5),
                 .s_qsa_attn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_mtp_kc.id, b_mtp_vc.id, b_qsa_out.id, b_qsa_ids.id }, 6),
                 .s_wout = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q8_GEMV_SN, &[_]i32{ b_qsa_out.id, m_wo.w.id, m_wo.s.id, m_wo.b.id, b_branch.id }, 5),
                 .s_mlp_wbnorm = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM, &[_]i32{ b_mtp_h.id, b_branch.id, b_inj.id, m_mn.id, b_normed.id }, 5),
@@ -4715,6 +4762,7 @@ pub const VkQwen4Engine = struct {
             .norm_mid_bf16 = norm_mid_bf16,
             .log2_theta = log2_theta,
             .has_mtp = want_mtp,
+            .qsa_idx = envQsaIdx(),
             .mtp_depth = mtp_depth,
             .mtp_adapt = envMtpAdapt(),
             .mtp_margin1 = envF32("TF_VK_MTP_M1", 0.6),
@@ -5114,6 +5162,15 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ls.s_k, &pc_k, @sizeOf(PcQ8), (eng.NKV * eng.HD + 3) / 4, 1, 1);
             const pc_v: PcQ8 = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, .act = 0, .streams = eng.S };
             c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ls.s_v, &pc_v, @sizeOf(PcQ8), (eng.NKV * eng.HD + 3) / 4, 1, 1);
+            if (eng.qsa_idx and ls.s_qsa_idx_proj >= 0) {
+                if (eng.has_mtp) {
+                    const pc_ip: PcQ8M2 = .{ .n = 640, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = 640 };
+                    c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_qsa_idx_proj, &pc_ip, @sizeOf(PcQ8M2), (640 + 15) / 16, 1, 1);
+                } else {
+                    const pc_ip: PcQ8 = .{ .n = 640, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
+                    c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_qsa_idx_proj, &pc_ip, @sizeOf(PcQ8), (640 + 15) / 16, 1, 1);
+                }
+            }
             c.tf_vk_l0_barrier(vk);
             const pc_qp: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.pos, .eps = eng.mc.eps, .log2base = eng.log2_theta };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP, ls.s_qsa_prep, &pc_qp, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
@@ -7586,6 +7643,10 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ms.s_k, &pc_k, @sizeOf(PcQ8), (eng.NKV * eng.HD + 3) / 4, 1, 1);
         const pc_v: PcQ8 = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, .act = 0, .streams = eng.S };
         c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ms.s_v, &pc_v, @sizeOf(PcQ8), (eng.NKV * eng.HD + 3) / 4, 1, 1);
+        if (eng.qsa_idx and ms.s_qsa_idx_proj >= 0) {
+            const pc_ip: PcQ8 = .{ .n = 640, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
+            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q8_GEMV, ms.s_qsa_idx_proj, &pc_ip, @sizeOf(PcQ8), (640 + 15) / 16, 1, 1);
+        }
         c.tf_vk_l0_barrier(vk);
         const pc_qp: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.mtp_pos, .eps = eng.mc.eps, .log2base = eng.log2_theta };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP, ms.s_qsa_prep, &pc_qp, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
@@ -7645,6 +7706,10 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ms.s_k, &pc_k, @sizeOf(PcQ8), (eng.NKV * eng.HD + 3) / 4, 1, 1);
         const pc_v: PcQ8 = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, .act = 0, .streams = eng.S };
         c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ms.s_v, &pc_v, @sizeOf(PcQ8), (eng.NKV * eng.HD + 3) / 4, 1, 1);
+        if (eng.qsa_idx and ms.s_qsa_idx_proj >= 0) {
+            const pc_ip: PcQ8 = .{ .n = 640, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
+            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q8_GEMV, ms.s_qsa_idx_proj, &pc_ip, @sizeOf(PcQ8), (640 + 15) / 16, 1, 1);
+        }
         c.tf_vk_l0_barrier(vk);
         const pc_qp: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.mtp_pos, .eps = eng.mc.eps, .log2base = eng.log2_theta };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP, ms.s_qsa_prep, &pc_qp, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
