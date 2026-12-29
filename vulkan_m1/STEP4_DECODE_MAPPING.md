@@ -52,3 +52,25 @@ The GPU SHARED_GUA_Q4 and shared-down Q4_GEMV_SN dispatches are skipped for that
 VK_HMX_SHARED_PACK / VK_HMX_SHARED_STAT print pack and per-token HMX time.
 
 Measured numbers: see the run log (pending phone; adb port closed at time of writing).
+
+## Status of the phone measurement (2026-12-29 ~11:55 EST)
+
+PENDING — the phone answered ICMP on 192.168.1.221 but TCP 5555 refused on ~15 attempts
+and a /24 scan (also 172.16.2/24, 192.168.0/2), i.e. adb-over-Wi-Fi was lost (phone
+reboot). Re-arm from Valhalla with a cable: `ssh sysadmin@100.113.225.66 "~/tensorfold-adb/adb tcpip 5555"`,
+then run:
+
+    /vol1/tensorfold/freya-decode/vulkan_m1/step4_shared_bench.sh s4-shared essay.json 64
+
+which pushes the build in /vol1/tensorfold/freya-build-decode (contains TF_VK_HMX_SHARED)
+to /data/local/tmp/tfdec and runs the same prompt twice (GPU shared expert, then
+TF_VK_HMX_SHARED=1, MTP off), printing VK_CHAT_DONE ms/token + logits_sha and
+VK_HMX_SHARED_STAT ms_per_token.
+
+Expected order of magnitude (bandwidth argument, to be confirmed): shared expert is
+3 x 655,360 B = 1.97 MB per layer per token = 78.6 MB/token for 40 layers. The GPU
+SHARED_GUA_Q4 + shared-down cost ~6-7 ms/token (13-14% of the 48.4 ms/token GPU total);
+78.6 MB at the CDSP observed ~14 GB/s streaming is ~5.6 ms/token before per-call
+overhead (120 calls/token). So HMX is expected to be at best a small win at M=1 — the
+shared expert is bandwidth-bound on both engines. Accuracy: HMX is fp16 internally vs
+bf16 on GPU, so logits_sha will differ slightly (~1e-3 rel, cf. Q2_HMX_NOTE.md).
