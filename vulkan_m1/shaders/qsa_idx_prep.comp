@@ -1,0 +1,61 @@
+#version 450
+#include "common.glsl"
+
+// QSA indexer prep for one token: RMSNorm (x q_layernorm) + partial RoPE (first RD=64 dims, non-interleaved
+// halves) of the 4 index query heads (128 dims each); the index key (dims 0..127) is stored raw.
+// Reads the 640-row index_qk_proj output (4 query heads then key, 128 dims each) for this token.
+// Dispatch: (1, 1, 1) with 128 threads (1 thread per index dim d=0..127).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer IqkBuf { uint16_t P[]; };   // [n_tok * iqk_stride] (bf16)
+layout(set = 0, binding = 1) readonly buffer QNormBuf { float QN[]; };   // [128] (1 + gamma)
+layout(set = 0, binding = 2) writeonly buffer IqBuf { uint16_t IQ[]; };  // [4 * 128] per token
+layout(set = 0, binding = 3) writeonly buffer IkBuf { uint16_t IK[]; };  // [max_ctx * 128]
+
+layout(push_constant) uniform PC {
+    uint pos;        // token position (rotary)
+    uint rd;         // 64
+    uint iqk_stride; // uint16 elements per token in P
+    uint iqk_off;    // uint16 element offset of this token's 640-row block in P
+    uint iq_out;     // uint16 element offset of this token's 4x128 block in IQ
+    float eps;       // 1e-6
+    float log2base;  // log2(1e7)
+} pc;
+
+shared float sh_ss[128];
+shared float sh_norm[128];
+
+void main() {
+    uint d = gl_LocalInvocationID.x;
+    uint base = pc.iqk_off;
+    // Key: raw copy of rows 512..639 (dims 0..127).
+    IK[pc.pos * 128u + d] = P[base + 512u + d];
+
+    uint hr = pc.rd >> 1u;
+    uint i = d % hr;
+    float freq = exp2(-(float(i) / float(hr)) * pc.log2base);
+    float angle = float(pc.pos) * freq;
+    float co = cos(angle);
+    float si = sin(angle);
+
+    for (uint h = 0u; h < 4u; ++h) {
+        uint src = base + h * 128u + d;
+        float x = bf(P[src]);
+        sh_ss[d] = x * x;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (d < s) sh_ss[d] += sh_ss[d + s];
+            barrier();
+        }
+        float inv = inversesqrt(sh_ss[0] / 128.0 + pc.eps);
+        sh_norm[d] = cut((x * inv) * QN[d]);
+        barrier();
+        float out_v = sh_norm[d];
+        if (d < pc.rd) {
+            out_v = (d < hr) ? (sh_norm[d] * co - sh_norm[d + hr] * si)
+                             : (sh_norm[d - hr] * si + sh_norm[d] * co);
+        }
+        IQ[pc.iq_out + h * 128u + d] = to_bf16(out_v);
+        barrier();
+    }
+}
