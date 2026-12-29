@@ -89,9 +89,11 @@ interface hmx_prefill {
     /*
      * Variant of moe_layer_q2s with a tile-mode switch and an optional
      * profiling output.
-     *   mode 0: 16384-byte tiles (8192 w + 8192 fp16 scale)
-     *   mode 1: 10240-byte tiles (8192 w + 2048 fp8 E4M3 scale, decoded in
-     *           the DSP via a 256-entry fp16 LUT)
+     *   mode 0: 16384-byte tiles (8192 w + 8192 fp16 scale), vec2 dequant
+     *   mode 1: 10240-byte tiles (8192 w + 2048 fp8 E4M3 scale, decoded with
+     *           HVX arithmetic, no table)
+     *   mode 2: same tiles as mode 0 (kept as an alias)
+     *   mode 3: same tiles as mode 0 but the legacy vec dequant (A/B)
      *   prof:  8 floats out: raw_read_ms, dequant_ms, hmx_ms, one_matrix_ms,
      *          raw_read_fp8_ms, dequant_fp8_ms, 0, 0 (all 0 when not profiled)
      */
@@ -123,8 +125,9 @@ interface hmx_prefill {
 
     /*
      * M-batched variant of the fused MoE layer (prefill): A is M x K, OUT is
-     * M x K, weights is M x 8 (per-token router weights). Same blob layout as
-     * moe_layer_x (mode 0 = 16384 B tiles, mode 1 = 10240 B fp8 tiles).
+     * M x K, weights is M x 8 (per-token router weights). Same blob layout and
+     * mode values as moe_layer_x (0 = 16384 B tiles, 1 = 10240 B fp8 tiles,
+     * 3 = legacy dequant for A/B).
      * Internally chunked in blocks of up to 128 rows so one weight pass per
      * chunk serves every token in it. M <= 128 is a single pass.
      * PROF (8 floats, when do_prof): pack_a_ms, gate_ms, up_ms, silu_ms,

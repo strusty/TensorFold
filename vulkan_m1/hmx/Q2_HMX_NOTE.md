@@ -244,3 +244,89 @@ Measured (mode 1 = fp8 tiles):
 IDL: method 6 `moe_bench` (microbench), method 7 `moe_layer_x`
 (mode 0/1 + optional PROF out). `moe_layer_q2s` (method 5) is unchanged and
 still calls the same code with mode 0.
+
+## M>1 batched fused layer (moe_layer_m, method 8) + faster dequant
+
+Status: numerically verified on the S26 Ultra CDSP (Hexagon v81), 2026-12-29.
+M=1 is still the slow case (weights read once per token); the batched layer is
+where HMX wins: one weight pass per chunk of up to 128 tokens.
+
+### IDL / bridge / test
+
+| file | change |
+|---|---|
+| `vulkan_m1/hmx/hmx_prefill.idl` | method 8 `moe_layer_m(A_fp16[M*K], B_q2s, gs[24], weights[M*8], K, mi, M, mode, do_prof, PROF[8], OUT_fp16[M*K])` |
+| `vulkan_m1/hmx/hmx_prefill_dsp.c` | `hmx_prefill_moe_layer_m`, `moe_gemm_mb`, `moe_pack_act_mb`, `hmx_mit_interleave_act_32xK_strided`, `hvx_dequant_q2_tile_to_vtcm_scaled_vec2` |
+| `vulkan_m1/vk_hmx_bridge.c/.h` | `tf_hmx_moe_layer_m` (bf16 in/out, NEON bf16<->fp16 row converts, method 8) |
+| `vulkan_m1/hmx/test_hmx_moe_m.c` | standalone on-phone test binary |
+| `vulkan_m1/hmx/run_moe_m_ref.py` | numpy fp32 reference, softmax router weights, adb round trip |
+
+Usage: `run_moe_m_ref.py <test_bin> <workdir> [K] [mi] [M] [mode] [do_prof]`
+`mode` 0 = 16384 B fp16-scale tiles, 1 = 10240 B fp8 tiles, 3 = legacy vec
+dequant (A/B). `test_hmx_moe` (M=1) gained bench ops 20/21/22 (vec2 dequant
+with/without prefetch, vec2 tile body).
+
+### Batched layer design
+
+- Weights (12.58 MB blob for K=2048, mi=512) are streamed ONCE per chunk;
+  a chunk is the largest multiple of 32 rows (<=128) whose VTCM layout fits
+  the 2 MiB budget. For M=128, K=2048 that is 128 rows in one pass:
+  A tiles (K) 4x4x32KB = 512 KB, act tiles (mi) 1x4x32KB = 128 KB, B 64 KB,
+  scales 4 KB, C hmx/tmp 12 KB, acc 16 KB, g/u 2x128KB fp16, out_f 128x2048
+  fp32 = 1 MB. The 32 KB staging buffer of the M=1 pack was removed
+  (`hmx_mit_interleave_act_32xK_strided` reads strided rows directly) so
+  128 rows fit without spilling.
+- The down-projection gs and the per-token router weight are folded into the
+  activation before the down GEMM (`moe_scale_rows_vtcm`): rows*mi multiplies
+  instead of the rows*K fp32 weighted sum per expert.
+- silu epilogue interleaves two 64-value chunks so the poly + 2 Newton
+  reciprocal chains overlap.
+- dequant vec2 (`hvx_dequant_q2_tile_to_vtcm_scaled_vec2`): plain `vmpy_hf`
+  instead of `vqf16 vmpy + vconv` (one less op per vector), all 7 kp shifts
+  independent (`vasl(t, 2*i)`), two groups in flight. Bit-identical output;
+  dequant-only (384 tiles, prefetched) 1.11 -> 0.94 ms; M=1 layer 2.22 -> 1.96 ms.
+
+### Measured (S26 Ultra CDSP, K=2048, mi=512, 8 experts, numpy fp32 ref)
+
+Host-timed per layer (50 iters, FastRPC round trip included), mode 0:
+
+| M | ms/layer | ms/token | max rel | rel RMS | DSP internal total |
+|---|---|---|---|---|---|
+| 1 | 1.86-1.96 | 1.86-1.96 | 4.08e-3 | 2.17e-3 | 1.48 |
+| 8 | 1.99-2.01 | 0.249 | 2.74e-3 | 2.09e-3 | 1.48 |
+| 32 | 2.25-2.29 | 0.070 | 4.08e-3 | 2.03e-3 | 1.71 |
+| 64 | 2.76-2.92 | 0.043-0.046 | 2.70e-3 | 2.07e-3 | 2.10 |
+| 128 | 3.80-4.04 | 0.030-0.032 | 3.33e-3 | 2.06e-3 | 2.98 |
+
+mode 1 (fp8 10240 B tiles) is 1-8% faster, more at small M (M=8: 1.88 vs
+2.00 ms, M=32: 2.13 vs 2.29, M=64: 2.66 vs 2.76, M=128: 3.76 vs 3.80), same
+accuracy: 0.0665 ms/token at M=32, 0.0416 at M=64, 0.0294 at M=128.
+
+DSP-internal breakdown at M=128 (qtimer, ms): pack_a 0.07, gate 0.74, up 0.73,
+silu+scale 0.42, pack_act 0.02, down 0.99, final 0.02 -> 2.98 ms. The host
+timing adds ~1 ms for bf16<->fp16 conversion of 128x2048 and the rpcmem copy.
+gate/up/down are dequant-bound: 384 tiles x ~2.5 us (dequant + 2x hmx per
+32-row m-tile; at M=128 each B tile is reused by 4 m-tiles so the HMX part is
+~4x the M=1 one: gate 0.74 vs 0.48).
+
+Extrapolation: 40 layers x 0.030 ms/token = **1.2 ms/token** for the MoE part
+at M=128 vs ~62 ms/token for the whole GPU decode, i.e. the prefill MoE is
+~50x cheaper per token than the M=1 DSP path. For M=8: 40 x 0.249 = 10 ms/token.
+
+### Remaining / not done
+
+1. Not wired into vk_engine.zig: the prefill path still uses the GPU
+   `moe_gate_up_silu_q2_mb` shaders. Wiring needs the expert-cache slot
+   pointers packed into the q2s blob (or a streaming packer) and the router
+   weights laid out M x 8.
+2. The host-side bf16<->fp16 conversion + rpcmem copy costs ~1 ms at M=128
+   (~25% of the call). Feeding fp16 activations directly or converting on the
+   DSP (fp16 in the IDL) would remove it.
+3. Dequant is still ~2.5 us/tile (0.94 ms for 384 tiles). At M>=64 the HMX
+   part is ~4x per tile, so the tile body is ~1.3-1.5 ms of the 3.0 ms.
+   A second B tile buffer (double-buffered dequant/HMX overlap) does NOT fit
+   at M=128: the layout is 2,094,304 of 2,097,152 B (only 2.8 KB spare). It
+   would need a smaller out_f (accumulate per n-tile into fp16 or stream the
+   output) or chunk=64 (then out_f is 512 KB and 2x64 KB B fits).
+4. M > 128 loops over 128-row chunks inside the DSP (correct but re-reads the
+   blob per chunk); a single 128-row chunk is the intended prefill size.

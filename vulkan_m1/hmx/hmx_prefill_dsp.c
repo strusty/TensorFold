@@ -1537,7 +1537,7 @@ int hmx_prefill_moe_layer_m(
              * weight into the activation: rows*mi elements instead of the
              * rows*K fp32 weighted-sum that would otherwise multiply per
              * output column. The down epilogue then only converts and adds. */
-            if (!(mode & 4)) moe_scale_rows_vtcm(g_out, wt_e, 8u, gs_d, rows, (uint32_t)mi);
+            moe_scale_rows_vtcm(g_out, wt_e, 8u, gs_d, rows, (uint32_t)mi);
             uint64_t td = do_prof ? moe_tick() : 0;
             if (do_prof) t_silu += (float)(td - tc) * tick_ms;
 
