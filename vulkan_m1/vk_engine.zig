@@ -2990,6 +2990,8 @@ const LayerSets = struct {
     s_qsa_idx_pool: i32 = -1,
     s_qsa_idx_score: i32 = -1,
     s_qsa_idx_select: i32 = -1,
+    b_qsa_ids_id: i32 = -1,
+    b_qsa_sc_id: i32 = -1,
     s_qsa_prep_mb: i32 = -1,
     s_qsa_attn_mb: i32 = -1,
     s_attn_norm_mb: i32 = -1,
@@ -3083,6 +3085,8 @@ const MtpSets = struct {
     s_qsa_idx_pool: i32 = -1,
     s_qsa_idx_score: i32 = -1,
     s_qsa_idx_select: i32 = -1,
+    b_qsa_ids_id: i32 = -1,
+    b_qsa_sc_id: i32 = -1,
     s_wout: i32,
     s_mlp_wbnorm: i32,
     s_mlp_down: i32,
@@ -3642,6 +3646,8 @@ pub const VkQwen4Engine = struct {
     s_qsa_idx_pool: i32 = -1,
     s_qsa_idx_score: i32 = -1,
     s_qsa_idx_select: i32 = -1,
+    b_qsa_ids_id: i32 = -1,
+    b_qsa_sc_id: i32 = -1,
     mtp_depth: u32 = 0,
     mtp_adapt: bool = false,
     mtp_margin1: f32 = 0.6,
@@ -4163,16 +4169,20 @@ pub const VkQwen4Engine = struct {
                     ls.b_qsa_ik_id = b_ik.id;
                     ls.b_qsa_pool_id = b_pool.id;
                     ls.s_qsa_idx_proj = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, iw.w.id, iw.s.id, iw.b.id, b_qsa_iqk.id }, 5);
+                    const b_ids = try VkBuf.alloc(vk, 2052 * 4); // this site selected ids
+                    const b_sc = try VkBuf.alloc(vk, ((MAX_CTX + 3) / 4 + 1) * 4); // this site block scores
+                    ls.b_qsa_ids_id = b_ids.id;
+                    ls.b_qsa_sc_id = b_sc.id;
                     ls.s_qsa_idx_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_PREP, &[_]i32{ b_qsa_iqk.id, iqn.id, b_qsa_iq.id, b_ik.id }, 4);
                     ls.s_qsa_idx_pool = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_POOL, &[_]i32{ b_ik.id, ikn.id, b_pool.id }, 3);
-                    ls.s_qsa_idx_score = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SCORE, &[_]i32{ b_qsa_iq.id, b_pool.id, b_qsa_sc.id }, 3);
-                    ls.s_qsa_idx_select = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SELECT, &[_]i32{ b_qsa_sc.id, b_qsa_ids.id }, 2);
+                    ls.s_qsa_idx_score = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SCORE, &[_]i32{ b_qsa_iq.id, b_pool.id, b_sc.id }, 3);
+                    ls.s_qsa_idx_select = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SELECT, &[_]i32{ b_sc.id, b_ids.id }, 2);
                 }
                 ls.s_q = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wq.w.id, wq.s.id, wq.b.id, b_qsa_in.id }, 5);
                 ls.s_k = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wk.w.id, wk.s.id, wk.b.id, b_qsa_in.id }, 5);
                 ls.s_v = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wv.w.id, wv.s.id, wv.b.id, b_qsa_in.id }, 5);
                 ls.s_qsa_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP, &[_]i32{ b_qsa_in.id, qn.id, kn.id, b_qsa_q.id, b_kc.id, b_vc.id }, 6);
-                ls.s_qsa_attn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id, b_qsa_ids.id }, 6);
+                ls.s_qsa_attn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id, if (ls.b_qsa_ids_id >= 0) ls.b_qsa_ids_id else b_qsa_ids.id }, 6);
                 ls.s_wout = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_qsa_out.id, wo.w.id, wo.s.id, wo.b.id, b_branch.id }, 5);
                 if (want_hmx_prefill) {
                     ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wq.w.ptr, wq.s.asU16().ptr, wq.b.asU16().ptr, wq.n, wq.k);
