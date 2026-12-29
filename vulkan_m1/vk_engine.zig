@@ -7512,7 +7512,7 @@ pub const VkQwen4Engine = struct {
                         }
                         if (nrow > 0) {
                             const slu: usize = @intCast(sl);
-                                ck.hmx_moe_gs = .{ eng.ec.b_gs_gate.asF32()[slu], eng.ec.b_gs_up.asF32()[slu], eng.ec.b_gs_down.asF32()[slu] };
+                            ck.hmx_moe_gs = .{ eng.ec.b_gs_gate.asF32()[slu], eng.ec.b_gs_up.asF32()[slu], eng.ec.b_gs_down.asF32()[slu] };
                             if (c.tf_hmx_moe_expert_m(a_buf.ptr, ck.hmx_moe_blob, &ck.hmx_moe_gs, &row_w, o_buf.ptr, eng.D, eng.MI, nrow, 0, 0, null) != 0) return error.HmxMoeFailed;
                             ck.hmx_moe_calls += 1;
                             for (0..nrow) |r| {
