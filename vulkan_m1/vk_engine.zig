@@ -3652,6 +3652,8 @@ pub const VkQwen4Engine = struct {
     b_qsa_ids: VkBuf = undefined,
     b_qsa_ids_site: VkBuf = undefined,
     b_qsa_sc_site: VkBuf = undefined,
+    b_qsa_pool_site: VkBuf = undefined,
+    b_qsa_iq_site: VkBuf = undefined,
     b_qsa_sc: VkBuf = undefined,
     s_qsa_idx_prep: i32 = -1,
     s_qsa_idx_pool: i32 = -1,
@@ -4044,6 +4046,8 @@ pub const VkQwen4Engine = struct {
         var layers: [40]LayerSets = undefined;
         var first_ids: ?VkBuf = null;
         var first_sc: ?VkBuf = null;
+        var first_pool: ?VkBuf = null;
+        var first_iq: ?VkBuf = null;
         var nb: [200]u8 = undefined;
         for (0..mc.layers) |L| {
             const is_lin = mc.kinds[L] == .linear_attention;
@@ -4182,15 +4186,18 @@ pub const VkQwen4Engine = struct {
                     ls.b_qsa_ik_id = b_ik.id;
                     ls.b_qsa_pool_id = b_pool.id;
                     ls.s_qsa_idx_proj = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, iw.w.id, iw.s.id, iw.b.id, b_qsa_iqk.id }, 5);
+                    const b_iq = try VkBuf.alloc(vk, 4 * 128 * 2); // this site index queries of the current token
                     const b_ids = try VkBuf.alloc(vk, 2052 * 4); // this site selected ids
                     const b_sc = try VkBuf.alloc(vk, ((MAX_CTX + 3) / 4 + 1) * 4); // this site block scores
                     ls.b_qsa_ids_id = b_ids.id;
                     ls.b_qsa_sc_id = b_sc.id;
                     if (first_ids == null) first_ids = b_ids;
                     if (first_sc == null) first_sc = b_sc;
-                    ls.s_qsa_idx_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_PREP, &[_]i32{ b_qsa_iqk.id, iqn.id, b_qsa_iq.id, b_ik.id }, 4);
+                    if (first_pool == null) first_pool = b_pool;
+                    if (first_iq == null) first_iq = b_iq;
+                    ls.s_qsa_idx_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_PREP, &[_]i32{ b_qsa_iqk.id, iqn.id, b_iq.id, b_ik.id }, 4);
                     ls.s_qsa_idx_pool = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_POOL, &[_]i32{ b_ik.id, ikn.id, b_pool.id }, 3);
-                    ls.s_qsa_idx_score = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SCORE, &[_]i32{ b_qsa_iq.id, b_pool.id, b_sc.id }, 3);
+                    ls.s_qsa_idx_score = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SCORE, &[_]i32{ b_iq.id, b_pool.id, b_sc.id }, 3);
                     ls.s_qsa_idx_select = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SELECT, &[_]i32{ b_sc.id, b_ids.id }, 2);
                 }
                 ls.s_q = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wq.w.id, wq.s.id, wq.b.id, b_qsa_in.id }, 5);
@@ -4855,6 +4862,8 @@ pub const VkQwen4Engine = struct {
             .b_qsa_iqk = b_qsa_iqk,
             .b_qsa_ids_site = first_ids orelse b_qsa_ids,
             .b_qsa_sc_site = first_sc orelse b_qsa_ids,
+            .b_qsa_pool_site = first_pool orelse b_qsa_ids,
+            .b_qsa_iq_site = first_iq orelse b_qsa_iq,
             .b_qsa_ids = b_qsa_ids,
             .b_qsa_sc = b_qsa_sc,
             .b_qsa_iq = b_qsa_iq,
@@ -5509,6 +5518,16 @@ pub const VkQwen4Engine = struct {
                 _ = std.c.write(fd, scb.ptr, scb.len);
                 const idb = std.mem.sliceAsBytes(ids[0..nids]);
                 _ = std.c.write(fd, idb.ptr, idb.len);
+            }
+            if (std.c.getenv("TF_VK_QSA_DUMP_IQ")) |dp2| {
+                const fd2 = std.c.open(dp2, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+                if (fd2 >= 0) {
+                    defer _ = std.c.close(fd2);
+                    const iq = std.mem.sliceAsBytes(eng.b_qsa_iq_site.asU16()[0 .. 4 * 128]);
+                    _ = std.c.write(fd2, iq.ptr, iq.len);
+                    const pool = std.mem.sliceAsBytes(eng.b_qsa_pool_site.asU16()[0 .. complete * 128]);
+                    _ = std.c.write(fd2, pool.ptr, pool.len);
+                }
             }
         }
     }
