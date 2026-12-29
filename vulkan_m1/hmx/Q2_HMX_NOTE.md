@@ -330,3 +330,52 @@ at M=128 vs ~62 ms/token for the whole GPU decode, i.e. the prefill MoE is
    output) or chunk=64 (then out_f is 512 KB and 2x64 KB B fits).
 4. M > 128 loops over 128-row chunks inside the DSP (correct but re-reads the
    blob per chunk); a single 128-row chunk is the intended prefill size.
+
+### Wired into vk_engine.zig: TF_VK_HMX_MOE=1 (method 9 moe_expert_m)
+
+Status: wired and runs end to end (builds clean, no NaN, per-layer hash equals
+the GPU path at L0 with chunk=32); **measured slower than the GPU MB path**,
+so it stays behind the flag (default off).
+
+- IDL method 9 `moe_expert_m(A_fp16, B_q2s, gs[3], weights[M], K, mi, M, mode,
+  do_prof, PROF, OUT)` = `moe_layer_m_core(n_exp=1, wstride=1)`: one expert's
+  gate/up/down, router weight folded per row (`OUT[m] = w[m] * MoE_e(A[m])`).
+- `vk_hmx_bridge`: `tf_hmx_alloc_moe_expert_blob` (1,572,864 B rpcmem),
+  `tf_hmx_pack_moe_expert_q2s_into` (one slot's gate/up/down -> q2s tiles),
+  `tf_hmx_moe_expert_m` (method 9).
+- `vk_engine.zig`: in the chunked-prefill Phase C, when `ck.hmx_moe_on`
+  (TF_VK_HMX_MOE=1 + TF_VK_HMX_PREFILL=1 + PREFILL_CHUNK + PREFILL_MOE_MB +
+  hc_mb_on), iterate `order[0..n_u]` (the chunk's expert union), gather that
+  expert's rows from `b_moe_x_mb` (pairs_u32: tok, tok*tk+slot), pack the
+  slot's weights into the blob, call `tf_hmx_moe_expert_m` with weight 1.0
+  (the GPU combine_mb applies the router weight), scatter into `b_moe_ys_mb`,
+  then run shared MLP + combine_mb + writeback as usual. The GPU mb shaders
+  are skipped for that layer.
+- fp16 saturation (+-65504) added to the DSP silu/scale/final conversions:
+  bf16-range activations overflowed fp16 and produced inf at L37 in one run.
+
+Measured (essay.json, 63 prompt tokens, 31 units, chunk=1024):
+  GPU path: prefill 2,226 ms (28.3 t/s), c_moe routed 5 ms, rest 119 ms.
+  HMX path: prefill 8,715 ms (7.2 t/s), c_moe 6,726 ms of which
+            pack_ms 4,396 + method 9 calls 2,250 (3,060 calls = ~0.73 ms/call).
+The GPU routed MoE is only ~5 ms of the whole 2.2 s prefill (0.2%): the
+chunked prefill is dominated by expert UFS loads (b_io ~1.4 s), attention
+HMX (a2 0.2 s) and A1/A3/A4/A5. Packing one 1.57 MB expert blob on the
+phone CPU costs ~1.4 ms (host: 0.55 ms after the L1-staged packer), and a
+chunk hits ~100-130 experts per layer x 40 layers, so the per-expert pack
+(1.57 MB x ~3,000 = 4.7 GB per chunk) swamps the 5 ms of GPU MoE work.
+
+Remaining:
+- The MoE is not where the prefill time is; wiring HMX MoE cannot help until
+  packing is avoided (pack the q2s blob once per cache slot on load and keep
+  it in the slot, or have the DSP read the vk slot layout directly). With
+  per-slot packed blobs the method-9 calls would be ~2.2 s / 40 layers... i.e.
+  still 2.2 s vs 5 ms GPU because each expert is called with M = counts[e]
+  ~ 2-20 rows and the 1.57 MB blob is read per call. Only large-M experts
+  (M=128 -> 3.8 ms/layer for 8 experts) win; with 100+ experts/layer at
+  M~5 the DSP path is ~100x the GPU work.
+- A batched-per-expert GPU-equivalent schedule (group tokens per expert,
+  M = counts[e]) on HMX needs the blob resident per expert (cache slot) and
+  only pays off when the cache holds most of the 256 experts (3072 MB cache
+  = 3276 slots, 1.57 MB x 256 x 40 layers = 16 GB, so a layer's 256 experts
+  do fit, but packing them per chunk is the cost).
