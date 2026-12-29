@@ -54,3 +54,22 @@ Committed (branch freya/s26u-128k, HEAD after this note):
 - It was investigating: q4_gemv/q4_gemv_m2/q4_gemv_sn_m2 shader structure (for the projection gemv), q4_gemv_sn_mb.comp, hc_up_mix_q4_m2/mb.comp, tf_hmx_pack_q4_from_vk / tf_hmx_gemm_q4_bf16 (the HMX path), cuda_attention.zig lines 120-330, inverseFrequencies.
 - Its qsa_attn.comp/qsa_attn_mb.comp copies in scratch were identical to the tree (md5 aed14fe5…/9719b72f…), so no changes there.
 - LESSON: keep deliberation short, write code early, commit often. Don't re-read the whole engine.
+
+## Progress 12-29 (third pass: indexer load + projection + per-site buffers)
+
+Commit 2f9cbc66f (HEAD): vk_engine.zig
+- loads the 33 indexer tensors: for every indexed-attention layer (layers that have the tensor) and mtp.layers.0:
+  index_qk_proj.weight [640,2048] via loadDenseChunked (q4 when q4_mode, like q_proj), q_layernorm/k_layernorm [128]
+  via loadF32Vec centered=true (= 1+gamma; qsa_idx_prep/pool multiply by it).
+- per site in LayerSets/MtpSets: b_qsa_iqn_id, b_qsa_ikn_id, b_qsa_ik_id (4*128 bf16, unfinished block),
+  b_qsa_pool_id ((MAX_CTX+3)/4*128 bf16), s_qsa_idx_proj (set: b_mixed -> b_qsa_iqk, shared m2_mult*640 bf16).
+- decode path (recordFront): after q/k/v, if TF_VK_QSA_IDX=1 and the site has a set, dispatch the 640-row proj
+  (p_gemv_m2 when mtp, p_gemv otherwise; PcQ8/PcQ8M2 n=640, k=D, out_off 0, y_stride 640). mtp draft head dispatches
+  its own after k/v (VK_PIPE_Q8_GEMV).
+- default off (eng.qsa_idx): dense path unchanged. Phone A/B this build: short 3e59ac5d86f4a2d2, essay 48206c7949a57d14
+  (same with TF_VK_QSA_IDX=1; hits/misses unchanged).
+
+## Still to do
+- qsa_idx_prep dispatch (decode/m2/mb) writing IK/IQ from b_qsa_iqk; then pool per completed block; score/select when
+  completed blocks > 512; sparse=1 on qsa_attn; m2 (recordFrontM2) and mb (recordFrontMb) projection dispatches; HMX prefill path.
+- snapshots/prefix reuse of index keys/pools; MAX_CTX raise.
