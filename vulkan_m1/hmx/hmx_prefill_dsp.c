@@ -867,6 +867,59 @@ static void moe_silu_mul_fp16(__fp16 *dst, const __fp16 *g, const __fp16 *u, uin
     }
 }
 
+/* ---- HVX epilogue (sf = fp32, 32 lanes) --------------------------------
+ * silu(g)*u with g,u fp16 from HMX: convert 64 halves -> two 32-lane fp32
+ * vectors (Q6_Wsf_vcvt_Vhf), compute silu with a 2^f polynomial for exp
+ * (same coefficients as moe_exp) and a reciprocal via integer bit hack +
+ * 2 Newton steps (max rel err 6.7e-6), multiply, convert back to fp16. */
+static inline HVX_Vector moe_silu32(HVX_Vector g) {
+    HVX_Vector ng = Q6_Vsf_vfneg_Vsf(g);
+    ng = Q6_Vsf_vmax_VsfVsf(ng, Q6_V_vsplat_R(0xc1f00000u)); /* clamp -g to [-30,30] */
+    ng = Q6_Vsf_vmin_VsfVsf(ng, Q6_V_vsplat_R(0x41f00000u));
+    HVX_Vector y = Q6_Vsf_vmpy_VsfVsf(ng, Q6_V_vsplat_R(0x3fb8aa3bu)); /* * log2e */
+    HVX_Vector magic = Q6_V_vsplat_R(0x4b400000u);   /* 1.5*2^23: round-to-int trick */
+    HVX_Vector tmp = Q6_Vsf_vadd_VsfVsf(y, magic);
+    HVX_Vector kf = Q6_Vsf_vsub_VsfVsf(tmp, magic);
+    HVX_Vector f = Q6_Vsf_vsub_VsfVsf(y, kf);
+    HVX_Vector p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(f, Q6_V_vsplat_R(0x3c1d955cu)), Q6_V_vsplat_R(0x3d635847u));
+    p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(f, p), Q6_V_vsplat_R(0x3e75fdf0u));
+    p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(f, p), Q6_V_vsplat_R(0x3f317218u));
+    p = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(f, p), Q6_V_vsplat_R(0x3f800000u));
+    /* integer reinterpret of the float lanes: sf and w share the register file */
+    HVX_Vector k = Q6_Vw_vsub_VwVw(tmp, magic);
+    HVX_Vector pb = Q6_Vw_vadd_VwVw(p, Q6_Vw_vasl_VwR(k, 23));
+    HVX_Vector d = Q6_Vsf_vadd_VsfVsf(pb, Q6_V_vsplat_R(0x3f800000u)); /* 1+exp(-g) */
+    HVX_Vector r = Q6_Vw_vsub_VwVw(Q6_V_vsplat_R(0x7ef311c3u), d);
+    HVX_Vector two = Q6_V_vsplat_R(0x40000000u);
+    r = Q6_Vsf_vmpy_VsfVsf(r, Q6_Vsf_vsub_VsfVsf(two, Q6_Vsf_vmpy_VsfVsf(d, r)));
+    r = Q6_Vsf_vmpy_VsfVsf(r, Q6_Vsf_vsub_VsfVsf(two, Q6_Vsf_vmpy_VsfVsf(d, r)));
+    return Q6_Vsf_vmpy_VsfVsf(g, r);
+}
+
+/* dst[i] = fp16(silu(g[i])*u[i]) for n fp16 values in VTCM (n % 64 == 0). */
+static inline void moe_silu_mul_vtcm(__fp16 *dst, const __fp16 *g, const __fp16 *u, uint32_t n) {
+    for (uint32_t i = 0; i < n; i += 64u) {
+        HVX_VectorPair gp = Q6_Wsf_vcvt_Vhf(*(const HVX_Vector *)(g + i));
+        HVX_VectorPair up = Q6_Wsf_vcvt_Vhf(*(const HVX_Vector *)(u + i));
+        HVX_Vector lo = Q6_Vsf_vmpy_VsfVsf(moe_silu32(Q6_V_lo_W(gp)), Q6_V_lo_W(up));
+        HVX_Vector hi = Q6_Vsf_vmpy_VsfVsf(moe_silu32(Q6_V_hi_W(gp)), Q6_V_hi_W(up));
+        *(HVX_Vector *)(dst + i) = Q6_Vhf_vcvt_VsfVsf(lo, hi);
+    }
+}
+
+/* acc[i] += w * y[i] for n fp16 values in VTCM (n % 64 == 0). */
+static inline void moe_wsum_vtcm(float *acc, const __fp16 *y, float w, uint32_t n) {
+    uint32_t wb;
+    memcpy(&wb, &w, 4);
+    HVX_Vector vw = Q6_V_vsplat_R(wb);
+    for (uint32_t i = 0; i < n; i += 64u) {
+        HVX_VectorPair yp = Q6_Wsf_vcvt_Vhf(*(const HVX_Vector *)(y + i));
+        HVX_Vector *a = (HVX_Vector *)(acc + i);
+        a[0] = Q6_Vsf_vadd_VsfVsf(a[0], Q6_Vsf_vmpy_VsfVsf(vw, Q6_V_lo_W(yp)));
+        a[1] = Q6_Vsf_vadd_VsfVsf(a[1], Q6_Vsf_vmpy_VsfVsf(vw, Q6_V_hi_W(yp)));
+    }
+}
+
 /* VTCM is HVX-access only: copy 128-byte vectors to/from a scalar buffer. */
 static inline void hvx_load_bytes(void *dst, const void *vtcm_src, size_t nbytes) {
     HVX_Vector *d = (HVX_Vector *)dst;
@@ -1059,19 +1112,7 @@ int hmx_prefill_moe_layer_x(
                     vtcm_b, vtcm_c_hmx, vtcm_c_tmp, vtcm_acc, u_out, (uint32_t)mi, gs_u,
                     tile_bytes, mode);
 
-        {
-            __fp16 gb[64] __attribute__((aligned(128))), ub[64] __attribute__((aligned(128))), ab[64] __attribute__((aligned(128)));
-            for (uint32_t i = 0; i < (uint32_t)mi; i += 64u) {
-                hvx_load_bytes(gb, g_out + i, 128);
-                hvx_load_bytes(ub, u_out + i, 128);
-                for (int j = 0; j < 64; j++) {
-                    float gf = (float)gb[j];
-                    float uf = (float)ub[j];
-                    ab[j] = (__fp16)((gf / (1.0f + moe_exp(-gf))) * uf);
-                }
-                hvx_store_bytes(act_out + i, ab, 128);
-            }
-        }
+        moe_silu_mul_vtcm(act_out, g_out, u_out, (uint32_t)mi);
 
         moe_pack_act_m1(vtcm_act_tile, vtcm_a_tmp, act_out, (uint32_t)mi);
 
@@ -1079,26 +1120,17 @@ int hmx_prefill_moe_layer_x(
                     vtcm_b, vtcm_c_hmx, vtcm_c_tmp, vtcm_acc, y_out, (uint32_t)K, gs_d,
                     tile_bytes, mode);
 
-        {
-            __fp16 yb[64] __attribute__((aligned(128)));
-            float ob[64] __attribute__((aligned(128)));
-            for (uint32_t i = 0; i < (uint32_t)K; i += 64u) {
-                hvx_load_bytes(yb, y_out + i, 128);
-                hvx_load_bytes(ob, out_f + i, 256);
-                for (int j = 0; j < 64; j++) ob[j] += w * (float)yb[j];
-                hvx_store_bytes(out_f + i, ob, 256);
-            }
-        }
+        moe_wsum_vtcm(out_f, y_out, w, (uint32_t)K);
     }
 
     {
         __fp16 *out_h = (__fp16 *)OUT_fp16;
-        float ob[64] __attribute__((aligned(128)));
         __fp16 hb[64] __attribute__((aligned(128)));
         for (uint32_t i = 0; i < (uint32_t)K; i += 64u) {
-            hvx_load_bytes(ob, out_f + i, 256);
-            for (int j = 0; j < 64; j++) hb[j] = (__fp16)ob[j];
-            for (int j = 0; j < 64; j++) out_h[i + j] = hb[j];
+            HVX_Vector a0 = *(const HVX_Vector *)(out_f + i);
+            HVX_Vector a1 = *(const HVX_Vector *)(out_f + i + 32);
+            *(HVX_Vector *)hb = Q6_Vhf_vcvt_VsfVsf(a0, a1);
+            memcpy(out_h + i, hb, 128);
         }
     }
 
@@ -1252,35 +1284,16 @@ int hmx_prefill_moe_bench(
             __fp16 *g_out = (__fp16 *)(vb + 0);
             __fp16 *u_out = (__fp16 *)(vb + 4096);
             __fp16 *act_out = (__fp16 *)(vb + 8192);
-            for (int e = 0; e < 8; e++) {
-                __fp16 gb[64] __attribute__((aligned(128))), ub[64] __attribute__((aligned(128))), ab[64] __attribute__((aligned(128)));
-                for (uint32_t i = 0; i < (uint32_t)mi; i += 64u) {
-                    hvx_load_bytes(gb, g_out + i, 128);
-                    hvx_load_bytes(ub, u_out + i, 128);
-                    for (int j = 0; j < 64; j++) {
-                        float gf = (float)gb[j];
-                        float uf = (float)ub[j];
-                        ab[j] = (__fp16)((gf / (1.0f + moe_exp(-gf))) * uf);
-                    }
-                    hvx_store_bytes(act_out + i, ab, 128);
-                }
-            }
+            for (int e = 0; e < 8; e++)
+                moe_silu_mul_vtcm(act_out, g_out, u_out, (uint32_t)mi);
             sink += (uint32_t)act_out[0];
         } else if (op == 18) {
             /* epilogue part B: weighted sum out_f += w*y (8 x K) */
             uint8_t *vb = g_vtcm;
             __fp16 *y_out = (__fp16 *)(vb + 16384);
             float *out_f = (float *)(vb + 65536);
-            for (int e = 0; e < 8; e++) {
-                __fp16 yb[64] __attribute__((aligned(128)));
-                float ob[64] __attribute__((aligned(128)));
-                for (uint32_t i = 0; i < (uint32_t)K; i += 64u) {
-                    hvx_load_bytes(yb, y_out + i, 128);
-                    hvx_load_bytes(ob, out_f + i, 256);
-                    for (int j = 0; j < 64; j++) ob[j] += 0.5f * (float)yb[j];
-                    hvx_store_bytes(out_f + i, ob, 256);
-                }
-            }
+            for (int e = 0; e < 8; e++)
+                moe_wsum_vtcm(out_f, y_out, 0.5f, (uint32_t)K);
             sink += (uint32_t)out_f[0];
         } else if (op == 19) {
             /* epilogue part C: pack act (mi -> 32x512 tile) x8 */
@@ -1337,26 +1350,9 @@ int hmx_prefill_moe_bench(
             __fp16 *y_out = (__fp16 *)(vb + 16384);
             float *out_f = (float *)(vb + 65536);
             for (int e = 0; e < 8; e++) {
-                __fp16 gb[64] __attribute__((aligned(128))), ub[64] __attribute__((aligned(128))), ab[64] __attribute__((aligned(128)));
-                for (uint32_t i = 0; i < (uint32_t)mi; i += 64u) {
-                    hvx_load_bytes(gb, g_out + i, 128);
-                    hvx_load_bytes(ub, u_out + i, 128);
-                    for (int j = 0; j < 64; j++) {
-                        float gf = (float)gb[j];
-                        float uf = (float)ub[j];
-                        ab[j] = (__fp16)((gf / (1.0f + moe_exp(-gf))) * uf);
-                    }
-                    hvx_store_bytes(act_out + i, ab, 128);
-                }
+                moe_silu_mul_vtcm(act_out, g_out, u_out, (uint32_t)mi);
                 moe_pack_act_m1(vtcm_x_tiles, vtcm_a_tmp, act_out, (uint32_t)mi);
-                __fp16 yb[64] __attribute__((aligned(128)));
-                float ob[64] __attribute__((aligned(128)));
-                for (uint32_t i = 0; i < (uint32_t)K; i += 64u) {
-                    hvx_load_bytes(yb, y_out + i, 128);
-                    hvx_load_bytes(ob, out_f + i, 256);
-                    for (int j = 0; j < 64; j++) ob[j] += 0.5f * (float)yb[j];
-                    hvx_store_bytes(out_f + i, ob, 256);
-                }
+                moe_wsum_vtcm(out_f, y_out, 0.5f, (uint32_t)K);
             }
             sink += (uint32_t)out_f[0];
         } else if (op == 13) {
@@ -1364,7 +1360,9 @@ int hmx_prefill_moe_bench(
             float *out_f = (float *)g_vtcm;
             __fp16 hb[64] __attribute__((aligned(128)));
             for (uint32_t i = 0; i < (uint32_t)K; i += 64u) {
-                hvx_load_bytes(hb, out_f + i, 256);
+                HVX_Vector a0 = *(const HVX_Vector *)(out_f + i);
+                HVX_Vector a1 = *(const HVX_Vector *)(out_f + i + 32);
+                *(HVX_Vector *)hb = Q6_Vhf_vcvt_VsfVsf(a0, a1);
                 sink += (uint32_t)hb[0];
             }
         }
