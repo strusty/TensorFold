@@ -69,7 +69,8 @@ void main() {
     uint p1_lim = pc.pos0 + t1;
     uint p2_lim = pc.pos0 + t2;
     uint p3_lim = pc.pos0 + t3;
-    uint ntok_max = pc.pos0 + t0 + cnt; // exclusive upper bound
+    // Sparse mode: the KV list holds pc.nids entries (kid maps list index -> token id); dense: pos0 + t0 + cnt.
+    uint ntok_max = (pc.sparse != 0u) ? pc.nids : (pc.pos0 + t0 + cnt); // exclusive upper bound
     if (gl_SubgroupSize >= 64u) {
         // The scores of BT = 64 KV tokens between two barriers (4 blocks of 64 lanes, 16 tokens each), then the softmax
         // recurrence over them without barriers. Same order of additions, so bit-identical to one token at a time.

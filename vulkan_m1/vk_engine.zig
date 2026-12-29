@@ -2990,6 +2990,7 @@ const LayerSets = struct {
     s_qsa_idx_pool: i32 = -1,
     s_qsa_idx_score: i32 = -1,
     s_qsa_idx_select: i32 = -1,
+    s_qsa_idx_proj_mb: i32 = -1,
     b_qsa_ids_id: i32 = -1,
     b_qsa_sc_id: i32 = -1,
     s_qsa_prep_mb: i32 = -1,
@@ -3771,7 +3772,10 @@ pub const VkQwen4Engine = struct {
     thermal_st: c_int = 0,
     step_count: u64 = 0,
     pos: u32 = 0,
-    stepped_ids: [4096]u32 = undefined,
+    stepped_ids: [16384]u32 = undefined,
+    qsa_last_pos: u32 = 0,
+    qsa_last_complete: u32 = 0,
+    qsa_last_nids: u32 = 0,
     stepped_len: u32 = 0,
     emb_loc: PleShardLoc = .{},
     ple_locs: [256]PleShardLoc = @splat(.{}),
@@ -4199,6 +4203,10 @@ pub const VkQwen4Engine = struct {
                     ls.s_qsa_idx_pool = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_POOL, &[_]i32{ b_ik.id, ikn.id, b_pool.id }, 3);
                     ls.s_qsa_idx_score = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SCORE, &[_]i32{ b_iq.id, b_pool.id, b_sc.id }, 3);
                     ls.s_qsa_idx_select = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_IDX_SELECT, &[_]i32{ b_sc.id, b_ids.id }, 2);
+                    if (q4_mode) {
+                        // m2 / mb (2 or 4 tokens per step) 640-row projection for the chunk tokens into b_qsa_iqk
+                        ls.s_qsa_idx_proj_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN4_MB, &[_]i32{ b_mixed.id, iw.w.id, iw.s.id, iw.b.id, b_qsa_iqk.id }, 5);
+                    }
                 }
                 ls.s_q = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wq.w.id, wq.s.id, wq.b.id, b_qsa_in.id }, 5);
                 ls.s_k = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wk.w.id, wk.s.id, wk.b.id, b_qsa_in.id }, 5);
@@ -4225,7 +4233,7 @@ pub const VkQwen4Engine = struct {
                     ls.s_k_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_mixed.id, wk.w.id, wk.s.id, wk.b.id, b_qsa_in.id }, 5);
                     ls.s_v_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_mixed.id, wv.w.id, wv.s.id, wv.b.id, b_qsa_in.id }, 5);
                     ls.s_qsa_prep_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP_MB, &[_]i32{ b_qsa_in.id, qn.id, kn.id, b_qsa_q.id, b_kc.id, b_vc.id }, 6);
-                    ls.s_qsa_attn_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id, b_qsa_ids.id }, 6);
+                    ls.s_qsa_attn_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id, if (ls.b_qsa_ids_id >= 0) ls.b_qsa_ids_id else b_qsa_ids.id }, 6);
                     ls.s_wout_d4 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_qsa_out.id, wo.w.id, wo.s.id, wo.b.id, b_branch.id }, 5);
                 }
             }
@@ -4703,7 +4711,7 @@ pub const VkQwen4Engine = struct {
                     for (&layers) |*ls_q| {
                         if (!ls_q.is_linear) {
                             ls_q.s_qsa_prep_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP_MB, &[_]i32{ b_hq.id, ls_q.b_qn_id, ls_q.b_kn_id, b_qm.id, ls_q.b_kc_id, ls_q.b_vc_id }, 6);
-                            ls_q.s_qsa_attn_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id, b_qsa_ids.id }, 6);
+                            ls_q.s_qsa_attn_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id, if (ls_q.b_qsa_ids_id >= 0) ls_q.b_qsa_ids_id else b_qsa_ids.id }, 6);
                         }
                     }
                     std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
@@ -5711,6 +5719,11 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_k, &pc_k, @sizeOf(PcQ8M2), (eng.NKV * eng.HD + 3) / 4, 1, 1);
             const pc_v: PcQ8M2 = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW };
             c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_v, &pc_v, @sizeOf(PcQ8M2), (eng.NKV * eng.HD + 3) / 4, 1, 1);
+            if (eng.qsa_idx and ls.s_qsa_idx_proj >= 0) {
+                // 640-row indexer projection for both tokens of the pair (m2 gemv, y_stride 640)
+                const pc_ip: PcQ8M2 = .{ .n = 640, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = 640 };
+                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_qsa_idx_proj, &pc_ip, @sizeOf(PcQ8M2), (640 + 15) / 16, 1, 1);
+            }
             c.tf_vk_l0_barrier(vk);
             const pc_qp0: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.pos, .eps = eng.mc.eps, .log2base = eng.log2_theta };
             const pc_qp1: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.pos + 1, .eps = eng.mc.eps, .log2base = eng.log2_theta };
@@ -5718,9 +5731,15 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_PREP, ls.s_qsa_prep_t1, &pc_qp1, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
             c.tf_vk_l0_barrier(vk);
             const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
-            const pc_qa0: PcQsaAttn = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .ntok = eng.pos + 1, .scale = sc };
-            const pc_qa1: PcQsaAttn = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .ntok = eng.pos + 2, .scale = sc };
+            // Per token: indexer chain then its attention. The selection lands in the shared IDS buffer, so the
+            // attention of token t must be dispatched before token t+1's select overwrites it (each dispatch
+            // ends with a barrier).
+            const qsp0 = eng.qsaIdxToken(ls, eng.pos, 0);
+            const pc_qa0: PcQsaAttn = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .ntok = eng.pos + 1, .scale = sc, .sparse = qsp0.sparse, .nids = qsp0.nids };
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_ATTN, ls.s_qsa_attn, &pc_qa0, @sizeOf(PcQsaAttn), eng.NQ, 1, 1);
+            c.tf_vk_l0_barrier(vk);
+            const qsp1 = eng.qsaIdxToken(ls, eng.pos + 1, 640);
+            const pc_qa1: PcQsaAttn = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .ntok = eng.pos + 2, .scale = sc, .sparse = qsp1.sparse, .nids = qsp1.nids };
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_ATTN, ls.s_qsa_attn_t1, &pc_qa1, @sizeOf(PcQsaAttn), eng.NQ, 1, 1);
             c.tf_vk_l0_barrier(vk);
             const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
@@ -6083,6 +6102,79 @@ pub const VkQwen4Engine = struct {
         return .{ .id0 = id0, .id1 = id1, .accepted = is_accept };
     }
 
+    // QSA indexer chain for ONE token of a multi-token chunk (recordFrontM2 / recordFrontMb): idx_prep (IK ring +
+    // IQ), idx_pool when a block completes, then idx_score + idx_select when complete > qsa_top. The 640-row
+    // projection of the chunk tokens must have been dispatched into b_qsa_iqk before (iqk_off selects this token).
+    // Returns the sparse flag and id count for the attention dispatch of this token.
+    fn qsaIdxToken(eng: *VkQwen4Engine, ls: LayerSets, pos: u32, iqk_off: u32) struct { sparse: u32, nids: u32 } {
+        if (!eng.qsa_idx or ls.s_qsa_idx_prep < 0) return .{ .sparse = 0, .nids = 0 };
+        const vk = eng.vk;
+        const pc_p: PcQsaIdxPrep = .{ .pos = pos, .rd = eng.RD, .iqk_stride = 640, .iqk_off = iqk_off, .iq_out = 0, .eps = eng.mc.eps, .log2base = eng.log2_theta };
+        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_IDX_PREP, ls.s_qsa_idx_prep, &pc_p, @sizeOf(PcQsaIdxPrep), 1, 1, 1);
+        if (pos % 4 == 3) {
+            const pc_pl: PcQsaIdxPool = .{ .block0 = pos / 4, .rd = eng.RD, .eps = eng.mc.eps, .log2base = eng.log2_theta };
+            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_IDX_POOL, ls.s_qsa_idx_pool, &pc_pl, @sizeOf(PcQsaIdxPool), 1, 1, 1);
+        }
+        const ntok = pos + 1;
+        const complete = ntok / 4;
+        if (complete <= eng.qsa_top) return .{ .sparse = 0, .nids = 0 };
+        const pc_sc: PcQsaIdxScore = .{ .block0 = 0, .complete = complete };
+        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_IDX_SCORE, ls.s_qsa_idx_score, &pc_sc, @sizeOf(PcQsaIdxScore), complete, 1, 1);
+        const pc_sel: PcQsaIdxSelect = .{ .complete = complete, .ntok = ntok, .top = eng.qsa_top, .ratio = 4 };
+        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_IDX_SELECT, ls.s_qsa_idx_select, &pc_sel, @sizeOf(PcQsaIdxSelect), 1, 1, 1);
+        const nids: u32 = eng.qsa_top * 4 + (ntok - complete * 4);
+        eng.qsa_last_pos = pos;
+        eng.qsa_last_complete = complete;
+        eng.qsa_last_nids = nids;
+        if (std.c.getenv("TF_VK_QSA_IDX_DBG") != null) {
+            std.debug.print("VK_QSA_MB pos={d} complete={d} nids={d} sparse=1\n", .{ pos, complete, nids });
+        }
+        return .{ .sparse = 1, .nids = nids };
+    }
+
+    // After a submit+wait (buffers readable): dump the first site's selection and index queries/pools for the
+    // token at eng.pos, same layout as the decode dump (TF_VK_QSA_DUMP / TF_VK_QSA_DUMP_IQ).
+    pub fn qsaDumpAfterWait(eng: *VkQwen4Engine) void {
+        if (!eng.qsa_idx or eng.b_qsa_ids_site.len == 0) return;
+        if (std.c.getenv("TF_VK_QSA_IDX_DBG") == null) return;
+        const complete = eng.qsa_last_complete;
+        if (complete <= eng.qsa_top) return;
+        const nids = eng.qsa_last_nids;
+        const ids = eng.b_qsa_ids_site.asU32();
+        var sorted = true;
+        var i: u32 = 1;
+        while (i < nids) : (i += 1) {
+            if (ids[i] <= ids[i - 1]) { sorted = false; break; }
+        }
+        std.debug.print("VK_QSA_MB pos={d} complete={d} nids={d} sorted={d} ids={any} tail={any}\n", .{ eng.qsa_last_pos, complete, nids, @intFromBool(sorted), ids[0..@min(nids, 8)], ids[nids -| 4..nids] });
+        if (std.c.getenv("TF_VK_QSA_DUMP")) |dp| {
+            const fd = std.c.open(dp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd >= 0) {
+                defer _ = std.c.close(fd);
+                const sc = eng.b_qsa_sc_site.asF32();
+                var hdr: [12]u8 = undefined;
+                std.mem.writeInt(u32, hdr[0..4], complete, .little);
+                std.mem.writeInt(u32, hdr[4..8], nids, .little);
+                std.mem.writeInt(u32, hdr[8..12], eng.qsa_top, .little);
+                _ = std.c.write(fd, &hdr, hdr.len);
+                const scb = std.mem.sliceAsBytes(sc[0..complete]);
+                _ = std.c.write(fd, scb.ptr, scb.len);
+                const idb = std.mem.sliceAsBytes(ids[0..nids]);
+                _ = std.c.write(fd, idb.ptr, idb.len);
+            }
+        }
+        if (std.c.getenv("TF_VK_QSA_DUMP_IQ")) |dp2| {
+            const fd2 = std.c.open(dp2, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd2 >= 0) {
+                defer _ = std.c.close(fd2);
+                const iq = std.mem.sliceAsBytes(eng.b_qsa_iq_site.asU16()[0 .. 4 * 128]);
+                _ = std.c.write(fd2, iq.ptr, iq.len);
+                const pool = std.mem.sliceAsBytes(eng.b_qsa_pool_site.asU16()[0 .. complete * 128]);
+                _ = std.c.write(fd2, pool.ptr, pool.len);
+            }
+        }
+    }
+
     fn recordFrontMb(eng: *VkQwen4Engine, ls: LayerSets, n_tok: u32) void {
         const vk = eng.vk;
         const y_grp: u32 = (n_tok + 3) / 4;
@@ -6133,12 +6225,21 @@ pub const VkQwen4Engine = struct {
             eng.dispatchGemvMb(ls.s_k_d4, &pc_k, eng.NKV * eng.HD, y_grp, false);
             const pc_v: PcQ4SnMb = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW, .n_tok = n_tok };
             eng.dispatchGemvMb(ls.s_v_d4, &pc_v, eng.NKV * eng.HD, y_grp, false);
+            if (eng.qsa_idx and ls.s_qsa_idx_proj_mb >= 0) {
+                // 640-row indexer projection for every token of the chunk (n_tok <= 4, b_qsa_iqk holds m2_mult)
+                const pc_ip: PcQ4SnMb = .{ .n = 640, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = 640, .n_tok = n_tok };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN4_MB, ls.s_qsa_idx_proj_mb, &pc_ip, @sizeOf(PcQ4SnMb), (640 + 3) / 4, (n_tok + 3) / 4, 1);
+            }
             c.tf_vk_l0_barrier(vk);
             const pc_qp: PcQsaPrepMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos0 = eng.pos, .n_tok = n_tok, .qsa_pw = eng.QSA_PW, .eps = eng.mc.eps, .log2base = eng.log2_theta };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ls.s_qsa_prep_d4, &pc_qp, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, n_tok, 1);
             const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
-            const pc_qa: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = eng.pos, .n_tok = n_tok, .qsa_pw = eng.QSA_PW, .scale = sc };
-            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_d4, &pc_qa, @sizeOf(PcQsaAttnMb), eng.NQ, y_grp, 1);
+            for (0..n_tok) |ti| {
+                const t: u32 = @intCast(ti);
+                const qsp = eng.qsaIdxToken(ls, eng.pos + t, t * 640);
+                const pc_qa: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = eng.pos + t, .n_tok = 1, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = t, .sparse = qsp.sparse, .nids = qsp.nids };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_d4, &pc_qa, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
+            }
             const pc_wo: PcQ4SnMb = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
             eng.dispatchGemvMb(ls.s_wout_d4, &pc_wo, eng.D, y_grp, true);
         }
@@ -6566,6 +6667,7 @@ pub const VkQwen4Engine = struct {
         }
         eng.mtp_accepted += n_acc;
         eng.mtp_rejected += @as(u32, @intCast(n_tok - 1)) - n_acc;
+        eng.qsaDumpAfterWait();
         return .{ .ids = ids, .n_acc = n_acc };
     }
 
@@ -7690,6 +7792,7 @@ pub const VkQwen4Engine = struct {
             L += 1;
         }
         eng.pos = @intCast(pos0 + toks.len);
+        eng.qsaDumpAfterWait();
         if (ut == 2) eng.cur_bank = bank0 ^ @as(u32, @intCast(n_units & 1));
         for (toks, 0..) |t, k| {
             const p = pos0 + k;
