@@ -321,3 +321,47 @@ save/restore of IK/pools exists yet, and it is not being exercised by multi-turn
   the mechanism that could eventually let sparse win — but with sparse prefill at ~22 t/s flat
   it needs dense to fall below ~22 t/s first, i.e. past 32k, probably at 48-64k. Measure sparse
   32k and 64k dense when the phone is back.
+
+## Progress 12-30 (tenth pass: sparse 32k measured; dense 64k FAILED VkSubmitFailed; sparse 64k skipped)
+
+Same build (freya-build128k @ fc6673040), same settings: hmx=1, chunk=1024, MTP=1, cache 3072 MB,
+max_tokens=128. Sparse = QSA_IDX=1, dense = QSA_IDX unset (binary accepts only "1"/"true" as on).
+
+### 32k sparse (p31900.json, 31,812 tok, CTX 32768, QSA_IDX=1) — FITS, slower prefill than dense
+
+  log bench/results/scale128k-32k-sparse.log (second run, 04:57:49 UTC; first 23:00 UTC run was the pause kill)
+  VK_ENGINE_READY max_ctx=32768 qsa_idx=1 cache_mb=3072 rss_mb=1559 swap_mb=168
+  load_ms=9996  prefill 1,850,226 ms = 17.19 t/s (31,810 chunked, 117,806 expert loads)
+  decode 20,204 ms = 6.29 t/s, mtp_acc 48/79, logits_sha 17b2f886e3c864f1
+  wall 1,883 s; thermal 0 -> 3 (skin 35.9 -> 44.7); free 4,576,648 -> 7,739,420 kB
+  vs dense 32k: prefill 27.25 t/s / decode 2.45 t/s, wall 1,320 s. Sparse prefill fell below the
+  earlier ~22 t/s flat line (22.50 at 7.8k, 22.33 at 15.9k) — thermal status 3 for most of the run.
+  Sparse decode (6.29) still beats dense decode (2.45) at 32k.
+
+### 64k dense (p63900.json, 63,900 tok, CTX 65536, QSA_IDX unset) — FAILED, no result
+
+  log bench/results/scale128k-64k-dense.log
+  VK_ENGINE_READY max_ctx=65536 qsa_idx=0 cache_mb=3072 rss_mb=1607 swap_mb=145 (load OK)
+  Then VK_CHAT_ERROR VkSubmitFailed — no VK_CHAT_PROFILE / VK_CHAT_DONE / logits_sha.
+  wall 4,828 s (80.5 min); thermal 3 -> 3 (skin 44.1 -> 44.9); free 7,729,512 -> 7,638,944 kB
+  (free after = process already exited; memory reclaimed).
+  Mid-run probes (host): MemAvailable ~645-750 MB, SwapFree ~10.2 GB of 12,583,908 kB
+  (~2.4 GB swap used), battery 80-81% charging, skin 44.4-45.0, thermal 3 throughout.
+  Post-mortem: fold8-vk-chat (pid 31003) was NOT killed by lowmemorykiller — it exited itself
+  (last logcat line 01:49:47 EST, skel unload); lowmemorykiller was reaping other background
+  apps under memory pressure. So: not a clean OOM kill, but 64k dense did not fit/complete —
+  VkSubmitFailed after 80 min of hard swapping at thermal 3. Not retried.
+
+### 64k sparse — SKIPPED
+
+  Gate was: only if dense 64k fits (rss sane, no OOM). Dense 64k did not complete, so sparse 64k
+  was not run. Sparse allocates the same max_ctx KV and is slower in prefill, so it was expected
+  to take >= dense 64k and hit the same submission failure under the same thermal/memory pressure.
+
+### Crossover verdict
+
+  Prefill t/s, dense vs sparse: 4.2k 86.15 vs 30.47; 7.8k 67.68 vs 22.50; 15.9k 49.78 vs 22.33;
+  31.8k 27.25 vs 17.19. Sparse did NOT cross over at 32k — it fell, not dense. The dense fall
+  (86 -> 27) is real but sparse fell faster once thermal 3 + swap set in. No crossover measured
+  up to 32k; 64k is unmeasurable in this configuration (dense VkSubmitFailed at 80 min).
+  Decode favours sparse at 32k (6.29 vs 2.45 t/s), but prefill dominates total wall time.
